@@ -9,14 +9,23 @@ import java.util.Map;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerChunkEvents;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.core.Holder;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.core.registries.Registries;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.biome.Biomes;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.LeavesBlock;
+import net.minecraft.world.level.block.RotatedPillarBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.chunk.PalettedContainer;
+import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.levelgen.structure.BoundingBox;
 import net.minecraft.world.level.levelgen.structure.StructurePiece;
@@ -38,10 +47,10 @@ import net.minecraft.world.level.levelgen.structure.StructureStart;
  *   d 16,500 - 17,300   Sandhills
  *   d 17,300 - 19,300   Sand Lands
  *   d 19,300 - 20,100   naturally generated overworld chunks
- *   d 20,100 - 21,700   repeating overworld chunks that decay
- *   d 21,700 - 22,700   floating Waterlands
- *   d 22,700 - 23,200   Gridlands
- *   d        > 23,200   void
+ *   d 20,100 - 23,300   repeating overworld chunks that decay
+ *   d 23,300 - 24,300   floating Waterlands
+ *   d 24,300 - 24,800   grassy Gridlands
+ *   d        > 24,800   void
  *
  * The "Farlands" terrain is the old terrain noise breaking down past 12,550,820 blocks (see
  * FarlandsTerrain): tall stretched walls and curtains of stone from y=-64 up to about y=255.
@@ -62,16 +71,17 @@ public class FarlandsMod implements ModInitializer {
     static final int SANDHILLS = 800;
     static final int SAND_LANDS = 2_000;
     static final int CHUNK_LANDS = 800;
-    static final int DECAYING_LANDS = 1_600;
+    static final int DECAYING_LANDS = 3_200;
     static final int WATER_LANDS = 1_000;
     static final int GRID_LANDS = 500;
     static final int TOP = 256;             // highest solid block
     static final int BOTTOM = -64;          // lowest solid block
+    private static final int BUILD_TOP = 319;
     static final int WATER_LEVEL = BOTTOM + 20;
-    private static final int SPIKE_SPACING = 80;
-    private static final int SPIKE_HEIGHT = 180;
-    private static final int SPIKE_MIN_WIDTH = 3;
-    private static final int SPIKE_MAX_WIDTH = 6;
+    private static final int SPIKE_SPACING = 32;
+    private static final int SPIKE_HEIGHT = 250;
+    private static final int SPIKE_MIN_WIDTH = 8;
+    private static final int SPIKE_MAX_WIDTH = 14;
     private static final int WATER_DEPTH = 20;
     // -----------------------------------------------------------------------------------------
 
@@ -162,7 +172,7 @@ public class FarlandsMod implements ModInitializer {
 
         boolean hasStructureLands = false;
         boolean hasCherryLands = false;
-        for (int lx = 0; lx < 16 && !(hasStructureLands && hasCherryLands); lx++) {
+        for (int lx = 0; lx < 16; lx++) {
             for (int lz = 0; lz < 16; lz++) {
                 Mode mode = modeAt(minX + lx, minZ + lz);
                 hasStructureLands |= mode == Mode.STRUCTURE_FARLANDS;
@@ -172,6 +182,7 @@ public class FarlandsMod implements ModInitializer {
         List<BoundingBox> boxes = hasStructureLands ? structureBoxes(level, cp, minX, minZ) : null;
         BlockState[] cherryTrees = hasCherryLands ? cherryTreeBlocks(level.getSeed(), minX, minZ) : null;
         Map<Long, LevelChunk> decayTemplates = new HashMap<>();
+        Map<Long, LevelChunk> chunkTemplates = new HashMap<>();
         byte[] terrain = null;
         boolean changed = false;
         for (int lx = 0; lx < 16; lx++) {
@@ -187,20 +198,22 @@ public class FarlandsMod implements ModInitializer {
                 }
                 int surface = surfaceHeight(level.getSeed(), mode, x, z);
                 int[] sandDepths = mode == Mode.SAND_LANDS ? surfaceDepths(terrain, lx, lz) : null;
+                LevelChunk chunkTemplate = mode == Mode.CHUNK_LANDS
+                        ? randomChunkTemplate(level, level.getSeed(), minX >> 4, minZ >> 4, 0xC8A11L, chunkTemplates)
+                        : null;
                 boolean xMajor = Math.abs(x) >= Math.abs(z);
                 int minorCoordinate = xMajor ? z : x;
                 int radialLocal = Math.floorMod(d - END_CHUNK_LANDS, 16);
                 int angularLocal = Math.floorMod(minorCoordinate, 16);
                 long radialBand = Math.floorDiv((long) d - END_CHUNK_LANDS, 16L);
-                // Reuse an Overworld template for each angular chunk and repeat it outward.
                 LevelChunk decayTemplate = mode == Mode.DECAYING_LANDS
                         ? decayTemplate(level, level.getSeed(), minorCoordinate, decayTemplates) : null;
-                int templateX = decayTemplate == null ? 0
-                        : decayTemplate.getPos().getMinBlockX() + (xMajor ? radialLocal : angularLocal);
-                int templateZ = decayTemplate == null ? 0
-                        : decayTemplate.getPos().getMinBlockZ() + (xMajor ? angularLocal : radialLocal);
-                BlockPos.MutableBlockPos decayPosition = decayTemplate == null
-                        ? null : new BlockPos.MutableBlockPos(templateX, BOTTOM, templateZ);
+                LevelChunk template = chunkTemplate != null ? chunkTemplate : decayTemplate;
+                BlockPos columnTemplatePosition = template == null ? null
+                        : templatePosition(template, mode, x, z, lx, lz);
+                BlockPos.MutableBlockPos templatePosition = template == null
+                        ? null : new BlockPos.MutableBlockPos(columnTemplatePosition.getX(), BOTTOM,
+                                columnTemplatePosition.getZ());
 
                 for (int si = 0; si < chunk.getSectionsCount(); si++) {
                     LevelChunkSection section = chunk.getSection(si);
@@ -210,8 +223,9 @@ public class FarlandsMod implements ModInitializer {
                         BlockState current = section.getBlockState(lx, ly, lz);
                         BlockState tree = cherryTrees == null || y < BOTTOM || y > TOP
                                 ? null : cherryTrees[FarlandsTerrain.index(lx, lz, y)];
-                        if (decayPosition != null) decayPosition.set(templateX, y, templateZ);
-                        BlockState want = wanted(mode, boxes, terrain, sandDepths, decayTemplate, decayPosition,
+                        if (templatePosition != null) templatePosition.set(columnTemplatePosition.getX(), y,
+                                columnTemplatePosition.getZ());
+                        BlockState want = wanted(mode, boxes, terrain, sandDepths, template, templatePosition,
                                 tree, surface, current, lx, lz, x, y, z, d, radialBand,
                                 radialLocal, angularLocal, level.getSeed());
                         if (want == null) continue; // keep what vanilla generated
@@ -237,6 +251,9 @@ public class FarlandsMod implements ModInitializer {
                     Heightmap.Types.WORLD_SURFACE));
         }
 
+        copyTemplateBlockEntities(level, chunk, level.getSeed(), minX, minZ, chunkTemplates, decayTemplates);
+        replaceFarlandsBiomes(level, chunk);
+
         // Remember that this chunk is done. Placing a block through the normal method also flags the
         // chunk as unsaved, so everything above is written to disk.
         chunk.setBlockState(marker, MARKER, 0);
@@ -244,7 +261,7 @@ public class FarlandsMod implements ModInitializer {
 
     /** Returns the block that should be at x,y,z, or null to keep the vanilla block. */
     private static BlockState wanted(Mode mode, List<BoundingBox> boxes, byte[] terrain, int[] sandDepths,
-                                     LevelChunk decayTemplate, BlockPos decayPosition, BlockState tree,
+                                     LevelChunk template, BlockPos templatePosition, BlockState tree,
                                      int surface, BlockState current, int lx, int lz, int x, int y, int z,
                                      int d, long radialBand, int radialLocal, int angularLocal, long seed) {
         switch (mode) {
@@ -283,31 +300,27 @@ public class FarlandsMod implements ModInitializer {
                 return Blocks.STONE.defaultBlockState();
             }
             case CHUNK_LANDS:
-                return current.is(Blocks.TUFF) ? Blocks.STONE.defaultBlockState() : null;
+                BlockState chunkBlock = template.getBlockState(templatePosition);
+                return chunkBlock.is(Blocks.TUFF) ? Blocks.STONE.defaultBlockState() : chunkBlock;
             case DECAYING_LANDS: {
                 double decayProgress = (d - END_CHUNK_LANDS) / (double) DECAYING_LANDS;
                 if (y < BOTTOM || y > TOP) return AIR;
-                BlockState source = decayTemplate.getBlockState(decayPosition);
+                BlockState source = template.getBlockState(templatePosition);
                 double density = 1.0D - decayProgress;
                 // Use a different mask for each repeated band so the terrain thins gradually.
                 long decaySalt = seed ^ (radialBand * 0x5EEDL);
-                if (source.isAir()
-                        || cellRandom(radialLocal, y, angularLocal, decaySalt) >= density) return AIR;
+                if (source.isAir() || (!source.hasBlockEntity()
+                        && cellRandom(radialLocal, y, angularLocal, decaySalt) >= density)) return AIR;
                 return source.is(Blocks.TUFF) ? Blocks.STONE.defaultBlockState() : source;
             }
             case WATER_LANDS:
                 return y >= WATER_LEVEL && y < WATER_LEVEL + WATER_DEPTH
                         ? Blocks.WATER.defaultBlockState() : AIR;
             case GRID_LANDS: {
-                double gridProgress = (d - END_WATER_LANDS) / (double) GRID_LANDS;
-                int gx = Math.floorDiv(x, 4);
-                int gy = Math.floorDiv(y, 4);
-                int gz = Math.floorDiv(z, 4);
                 return y >= BOTTOM && y <= TOP
                         && Math.floorMod(x, 4) == 0 && Math.floorMod(y, 4) == 0
                         && Math.floorMod(z, 4) == 0
-                        && cellRandom(gx, gy, gz, seed ^ 0x6A1DL) < 0.85D * (1.0D - gridProgress)
-                        ? Blocks.STONE.defaultBlockState() : AIR;
+                        ? Blocks.GRASS_BLOCK.defaultBlockState() : AIR;
             }
             default:
                 return current;
@@ -370,7 +383,7 @@ public class FarlandsMod implements ModInitializer {
                     }
                 }
             }
-            return base + (int) Math.round(peak);
+            return Math.min(BUILD_TOP, base + (int) Math.round(peak));
         }
         if (mode == Mode.CHERRY_LANDS) {
             double terraces = smoothNoise(seed, x, z, 112, 911L) * 30.0D
@@ -399,31 +412,210 @@ public class FarlandsMod implements ModInitializer {
         });
     }
 
+    private static LevelChunk randomChunkTemplate(ServerLevel level, long seed, int targetChunkX,
+                                                  int targetChunkZ, long salt,
+                                                  Map<Long, LevelChunk> templates) {
+        long key = ((long) targetChunkX << 32) ^ (targetChunkZ & 0xFFFFFFFFL);
+        return templates.computeIfAbsent(key, ignored -> {
+            long hash = mix(seed, targetChunkX, targetChunkZ, salt);
+            int sourceChunkX = (int) Long.remainderUnsigned(hash, 100_001L) - 50_000;
+            int sourceChunkZ = (int) Long.remainderUnsigned(hash >>> 11, 100_001L) - 50_000;
+            return level.getChunk(sourceChunkX, sourceChunkZ);
+        });
+    }
+
+    private static LevelChunk templateForColumn(ServerLevel level, long seed, Mode mode, int x, int z,
+                                                int targetChunkX, int targetChunkZ,
+                                                Map<Long, LevelChunk> chunkTemplates,
+                                                Map<Long, LevelChunk> decayTemplates) {
+        if (mode == Mode.CHUNK_LANDS) {
+            return randomChunkTemplate(level, seed, targetChunkX, targetChunkZ, 0xC8A11L, chunkTemplates);
+        }
+        if (mode == Mode.DECAYING_LANDS) {
+            int minor = Math.abs(x) >= Math.abs(z) ? z : x;
+            return decayTemplate(level, seed, minor, decayTemplates);
+        }
+        return null;
+    }
+
+    private static BlockPos templatePosition(LevelChunk template, Mode mode, int x, int z, int lx, int lz) {
+        int sourceX = lx;
+        int sourceZ = lz;
+        if (mode == Mode.DECAYING_LANDS) {
+            boolean xMajor = Math.abs(x) >= Math.abs(z);
+            int radial = Math.floorMod(Math.max(Math.abs(x), Math.abs(z)) - EDGE - END_CHUNK_LANDS, 16);
+            int angular = Math.floorMod(xMajor ? z : x, 16);
+            sourceX = xMajor ? radial : angular;
+            sourceZ = xMajor ? angular : radial;
+        }
+        return new BlockPos(template.getPos().getMinBlockX() + sourceX, 0,
+                template.getPos().getMinBlockZ() + sourceZ);
+    }
+
+    private static void replaceFarlandsBiomes(ServerLevel level, LevelChunk chunk) {
+        int minX = chunk.getPos().getMinBlockX();
+        int minZ = chunk.getPos().getMinBlockZ();
+        Holder<Biome> voidBiome = level.registryAccess().lookupOrThrow(Registries.BIOME).getOrThrow(Biomes.THE_VOID);
+        LevelChunkSection[] sections = chunk.getSections();
+
+        for (int sectionIndex = 0; sectionIndex < sections.length; sectionIndex++) {
+            LevelChunkSection targetSection = sections[sectionIndex];
+            PalettedContainer<Holder<Biome>> biomes = targetSection.getBiomes().copy();
+            for (int qx = 0; qx < 4; qx++) {
+                for (int qz = 0; qz < 4; qz++) {
+                    int x = minX + qx * 4 + 2;
+                    int z = minZ + qz * 4 + 2;
+                    Mode mode = modeAt(x, z);
+                    if (mode == Mode.VANILLA) continue;
+
+                    for (int qy = 0; qy < 4; qy++) {
+                        biomes.set(qx, qy, qz, voidBiome);
+                    }
+                }
+            }
+            sections[sectionIndex] = new LevelChunkSection(targetSection.getStates().copy(), biomes);
+        }
+        chunk.setLightCorrect(false);
+    }
+
+    private static void copyTemplateBlockEntities(ServerLevel level, LevelChunk target, long seed,
+                                                  int minX, int minZ,
+                                                  Map<Long, LevelChunk> chunkTemplates,
+                                                  Map<Long, LevelChunk> decayTemplates) {
+        List<BlockPos> oldPositions = new ArrayList<>(target.getBlockEntitiesPos());
+        for (BlockPos pos : oldPositions) {
+            Mode mode = modeAt(pos.getX(), pos.getZ());
+            if (mode == Mode.CHUNK_LANDS || mode == Mode.DECAYING_LANDS) target.removeBlockEntity(pos);
+        }
+
+        for (int lx = 0; lx < 16; lx++) {
+            for (int lz = 0; lz < 16; lz++) {
+                int x = minX + lx;
+                int z = minZ + lz;
+                Mode mode = modeAt(x, z);
+                if (mode != Mode.CHUNK_LANDS && mode != Mode.DECAYING_LANDS) continue;
+                LevelChunk source = templateForColumn(level, seed, mode, x, z,
+                        target.getPos().x, target.getPos().z, chunkTemplates, decayTemplates);
+                boolean xMajor = Math.abs(x) >= Math.abs(z);
+                int d = Math.max(Math.abs(x), Math.abs(z)) - EDGE;
+                int radialLocal = Math.floorMod(d - END_CHUNK_LANDS, 16);
+                int angularLocal = Math.floorMod(xMajor ? z : x, 16);
+                int sourceX = source.getPos().getMinBlockX()
+                        + (mode == Mode.CHUNK_LANDS ? lx : xMajor ? radialLocal : angularLocal);
+                int sourceZ = source.getPos().getMinBlockZ()
+                        + (mode == Mode.CHUNK_LANDS ? lz : xMajor ? angularLocal : radialLocal);
+
+                for (BlockPos sourcePos : source.getBlockEntitiesPos()) {
+                    if (sourcePos.getX() != sourceX || sourcePos.getZ() != sourceZ) continue;
+                    BlockPos targetPos = new BlockPos(x, sourcePos.getY(), z);
+                    BlockState state = target.getBlockState(targetPos);
+                    if (!state.hasBlockEntity()) continue;
+                    BlockEntity sourceEntity = source.getBlockEntity(sourcePos);
+                    if (sourceEntity == null) continue;
+                    CompoundTag tag = sourceEntity.saveWithFullMetadata(level.registryAccess());
+                    tag.putInt("x", x);
+                    tag.putInt("y", targetPos.getY());
+                    tag.putInt("z", z);
+                    if (tag.contains("LootTable")) {
+                        tag.putLong("LootTableSeed", mix(seed, sourcePos.getX(), sourcePos.getZ(), sourcePos.getY()));
+                    }
+                    BlockEntity copy = BlockEntity.loadStatic(targetPos, state, tag, level.registryAccess());
+                    if (copy != null) target.setBlockEntity(copy);
+                    if (mode == Mode.DECAYING_LANDS && state.is(Blocks.SPAWNER)) {
+                        placeDungeonChest(level, target, targetPos, seed, sourcePos);
+                    }
+                }
+            }
+        }
+    }
+
+    private static void placeDungeonChest(ServerLevel level, LevelChunk target, BlockPos spawner,
+                                          long seed, BlockPos sourceSpawner) {
+        int firstDirection = (int) Long.remainderUnsigned(
+                mix(seed, sourceSpawner.getX(), sourceSpawner.getZ(), sourceSpawner.getY()), 4L);
+        for (int i = 0; i < 4; i++) {
+            Direction direction = Direction.from2DDataValue((firstDirection + i) & 3);
+            BlockPos chestPos = spawner.relative(direction);
+            if ((chestPos.getX() >> 4) != target.getPos().x
+                    || (chestPos.getZ() >> 4) != target.getPos().z) continue;
+            if (!target.getBlockState(chestPos).isAir()
+                    || !target.getBlockState(chestPos.below()).isSolid()) continue;
+            BlockState chestState = Blocks.CHEST.defaultBlockState();
+            target.setBlockState(chestPos, chestState, 0);
+            BlockEntity chest = target.getBlockEntity(chestPos);
+            if (chest == null) continue;
+            CompoundTag tag = chest.saveWithFullMetadata(level.registryAccess());
+            tag.putString("LootTable", "minecraft:chests/simple_dungeon");
+            tag.putLong("LootTableSeed",
+                    mix(seed, sourceSpawner.getX(), sourceSpawner.getZ(), sourceSpawner.getY()));
+            BlockEntity lootChest = BlockEntity.loadStatic(chestPos, chestState, tag, level.registryAccess());
+            if (lootChest != null) target.setBlockEntity(lootChest);
+            return;
+        }
+    }
+
     private static BlockState[] cherryTreeBlocks(long seed, int minX, int minZ) {
         BlockState[] blocks = new BlockState[256 * FarlandsTerrain.HEIGHT];
         BlockState leaves = Blocks.CHERRY_LEAVES.defaultBlockState().setValue(LeavesBlock.PERSISTENT, true);
-        int firstTileX = Math.floorDiv(minX - 24, 24);
-        int lastTileX = Math.floorDiv(minX + 39, 24);
-        int firstTileZ = Math.floorDiv(minZ - 24, 24);
-        int lastTileZ = Math.floorDiv(minZ + 39, 24);
+        int spacing = 9;
+        int firstTileX = Math.floorDiv(minX - spacing, spacing);
+        int lastTileX = Math.floorDiv(minX + 15 + spacing, spacing);
+        int firstTileZ = Math.floorDiv(minZ - spacing, spacing);
+        int lastTileZ = Math.floorDiv(minZ + 15 + spacing, spacing);
 
         for (int tileX = firstTileX; tileX <= lastTileX; tileX++) {
             for (int tileZ = firstTileZ; tileZ <= lastTileZ; tileZ++) {
                 long hash = mix(seed, tileX, tileZ, 0xC4E22L);
-                if (Long.remainderUnsigned(hash, 100L) >= 45L) continue;
+                if (Long.remainderUnsigned(hash, 100L) >= 90L) continue;
 
-                int treeX = tileX * 24 + 2 + (int) Long.remainderUnsigned(hash >>> 9, 20L);
-                int treeZ = tileZ * 24 + 2 + (int) Long.remainderUnsigned(hash >>> 19, 20L);
+                int treeX = tileX * spacing + 1 + (int) Long.remainderUnsigned(hash >>> 9, spacing - 2L);
+                int treeZ = tileZ * spacing + 1 + (int) Long.remainderUnsigned(hash >>> 19, spacing - 2L);
                 int ground = surfaceHeight(seed, Mode.CHERRY_LANDS, treeX, treeZ);
-                int trunkHeight = 5 + (int) Long.remainderUnsigned(hash >>> 29, 3L);
+                int trunkHeight = 5 + (int) Long.remainderUnsigned(hash >>> 29, 5L);
+                int canopyRadius = 3 + (int) Long.remainderUnsigned(hash >>> 37, 3L);
+                int canopyHeight = 3 + (int) Long.remainderUnsigned(hash >>> 43, 3L);
+                int canopyBase = ground + trunkHeight - canopyHeight / 2;
 
-                for (int layer = 0; layer < 3; layer++) {
-                    int radius = layer == 2 ? 1 : 2;
-                    int leafY = ground + trunkHeight - 2 + layer;
+                int branchCount = 2 + (int) Long.remainderUnsigned(hash >>> 51, 3L);
+                Map<BlockPos, BlockState> branchLogs = new HashMap<>();
+                for (int branch = 0; branch < branchCount; branch++) {
+                    long branchHash = mix(hash, branch, trunkHeight, 0xB4A6C4L);
+                    double angle = (Long.remainderUnsigned(branchHash, 360L) / 180.0D) * Math.PI;
+                    Direction.Axis branchAxis = Math.abs(Math.cos(angle)) >= Math.abs(Math.sin(angle))
+                            ? Direction.Axis.X : Direction.Axis.Z;
+                    BlockState branchState = Blocks.CHERRY_LOG.defaultBlockState()
+                            .setValue(RotatedPillarBlock.AXIS, branchAxis);
+                    int branchLength = 2 + (int) Long.remainderUnsigned(branchHash >>> 9, 3L);
+                    int branchY = ground + trunkHeight - 2
+                            - (int) Long.remainderUnsigned(branchHash >>> 17, 3L);
+                    for (int step = 1; step <= branchLength; step++) {
+                        int branchX = treeX + (int) Math.round(Math.cos(angle) * step);
+                        int branchZ = treeZ + (int) Math.round(Math.sin(angle) * step);
+                        int branchBlockY = branchY + step / 2;
+                        branchLogs.put(new BlockPos(branchX, branchBlockY, branchZ), branchState);
+                        if (step == branchLength) {
+                            int lobeRadius = 2 + (int) Long.remainderUnsigned(branchHash >>> 23, 2L);
+                            for (int dx = -lobeRadius; dx <= lobeRadius; dx++) {
+                                for (int dz = -lobeRadius; dz <= lobeRadius; dz++) {
+                                    if (dx * dx + dz * dz > lobeRadius * lobeRadius + 1) continue;
+                                    setTreeBlock(blocks, minX, minZ, branchX + dx,
+                                            branchBlockY + Math.floorDiv(dx + dz, 3), branchZ + dz, leaves);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for (int layer = 0; layer <= canopyHeight; layer++) {
+                    int radius = Math.max(1, canopyRadius - Math.abs(layer - canopyHeight / 2));
                     for (int dx = -radius; dx <= radius; dx++) {
                         for (int dz = -radius; dz <= radius; dz++) {
-                            if (dx * dx + dz * dz > radius * radius + 1) continue;
-                            setTreeBlock(blocks, minX, minZ, treeX + dx, leafY, treeZ + dz, leaves);
+                            if (dx * dx + dz * dz > radius * radius + 2) continue;
+                            long leafHash = mix(hash, dx, dz, layer);
+                            if (Math.abs(dx) == radius && Math.abs(dz) == radius
+                                    && Long.remainderUnsigned(leafHash, 3L) == 0L) continue;
+                            setTreeBlock(blocks, minX, minZ, treeX + dx,
+                                    canopyBase + layer, treeZ + dz, leaves);
                         }
                     }
                 }
@@ -431,6 +623,30 @@ public class FarlandsMod implements ModInitializer {
                     setTreeBlock(blocks, minX, minZ, treeX, ground + dy, treeZ,
                             Blocks.CHERRY_LOG.defaultBlockState());
                 }
+                for (Map.Entry<BlockPos, BlockState> branchLog : branchLogs.entrySet()) {
+                    BlockPos pos = branchLog.getKey();
+                    setTreeBlock(blocks, minX, minZ, pos.getX(), pos.getY(), pos.getZ(), branchLog.getValue());
+                }
+            }
+        }
+
+        for (int lx = 0; lx < 16; lx++) {
+            for (int lz = 0; lz < 16; lz++) {
+                int x = minX + lx;
+                int z = minZ + lz;
+                int y = surfaceHeight(seed, Mode.CHERRY_LANDS, x, z);
+                if (y + 1 > TOP || blocks[FarlandsTerrain.index(lx, lz, y + 1)] != null) continue;
+                double patch = cellRandom(Math.floorDiv(x, 6), 0, Math.floorDiv(z, 6), seed ^ 0x6A55L);
+                double density = cellRandom(x, 1, z, seed ^ 0xF10A3L);
+                if (density > 0.32D + patch * 0.22D) continue;
+                double type = cellRandom(x, 2, z, seed ^ 0xF10A3L);
+                BlockState vegetation = type > 0.91D ? Blocks.CORNFLOWER.defaultBlockState()
+                        : type > 0.82D ? Blocks.ALLIUM.defaultBlockState()
+                        : type > 0.71D ? Blocks.PINK_TULIP.defaultBlockState()
+                        : type > 0.60D ? Blocks.DANDELION.defaultBlockState()
+                        : type > 0.50D ? Blocks.POPPY.defaultBlockState()
+                        : Blocks.SHORT_GRASS.defaultBlockState();
+                blocks[FarlandsTerrain.index(lx, lz, y + 1)] = vegetation;
             }
         }
         return blocks;

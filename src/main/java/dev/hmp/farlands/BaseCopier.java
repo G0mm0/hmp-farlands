@@ -20,6 +20,8 @@ import org.slf4j.LoggerFactory;
 
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+import net.fabricmc.fabric.api.event.player.PlayerBlockBreakEvents;
+import net.fabricmc.fabric.api.event.player.UseBlockCallback;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.core.BlockPos;
 import net.minecraft.nbt.CompoundTag;
@@ -28,6 +30,8 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.Clearable;
 import net.minecraft.world.Container;
+import net.minecraft.world.InteractionResult;
+import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Blocks;
@@ -60,8 +64,8 @@ import net.minecraft.world.level.storage.LevelResource;
  * REFRESH  - every `refreshMinutes` game minutes the copy is updated with the current state of the
  *            base, but only if the base was not damaged: if more than `removedLimit` blocks that
  *            are in the copy are gone from the base, the base is assumed to be griefed or blown up
- *            and the old, intact copy is kept. As soon as somebody has spent time near the copy in the
- *            Farlands, it is locked and never refreshed, so their changes there stay.
+ *            and the old, intact copy is kept. Time spent near the copy or any player block edit
+ *            locks it permanently, so changes there stay.
  *
  * Settings are read from config/farlands.properties (created on the first start).
  */
@@ -143,6 +147,33 @@ final class BaseCopier {
         ServerTickEvents.END_WORLD_TICK.register(level -> {
             if (ready && level.dimension() == Level.OVERWORLD) tick(level);
         });
+        PlayerBlockBreakEvents.AFTER.register((world, player, pos, state, blockEntity) ->
+                protectEditedCopy(world, pos));
+        UseBlockCallback.EVENT.register((player, world, hand, hit) -> {
+            if (!player.isSpectator() && player.getItemInHand(hand).getItem() instanceof BlockItem) {
+                protectEditedCopy(world, hit.getBlockPos());
+                protectEditedCopy(world, hit.getBlockPos().relative(hit.getDirection()));
+            }
+            return InteractionResult.PASS;
+        });
+    }
+
+    private static void protectEditedCopy(Level world, BlockPos pos) {
+        if (!(world instanceof ServerLevel) || world.dimension() != Level.OVERWORLD) return;
+        int cx = pos.getX() >> 4;
+        int cz = pos.getZ() >> 4;
+        boolean changed = false;
+        for (Base base : BASES) {
+            if (cx < base.dstCx - base.radius || cx > base.dstCx + base.radius
+                    || cz < base.dstCz - base.radius || cz > base.dstCz + base.radius) continue;
+            if (base.locked) continue;
+            base.locked = true;
+            TASKS.removeIf(task -> task.base == base);
+            LOGGER.info("Farlands: player edit in copied base at chunk ({}, {}); locking it against refresh",
+                    base.dstCx, base.dstCz);
+            changed = true;
+        }
+        if (changed) saveAll();
     }
 
     // ---- tick -------------------------------------------------------------------------------
@@ -297,6 +328,7 @@ final class BaseCopier {
 
     private static void scheduleRefreshes(long now) {
         for (Base base : BASES) {
+            if (base.locked) continue;
             if (hasTask(base)) continue;
             if (!base.copied) {
                 TASKS.add(new Task(base, false)); // for example the server stopped in the middle of the first copy
