@@ -3,7 +3,7 @@
   "id": "farlands",
   "version": "${version}",
   "name": "Farlands",
-  "description": "A stone Farlands beyond 12,550,820 blocks: plain stone, a void gap, stone with structures, a chessboard of chunks, a corrupting edge, then void.",
+  "description": "A Farlands terrain adventure beyond 12,550,820 blocks: Spikelands, Cherry Lands, Grasshills, sand biomes, Chunk Lands, decaying patterns, Waterlands, Gridlands, then void.",
   "authors": ["you"],
   "license": "MIT",
   "environment": "*",
