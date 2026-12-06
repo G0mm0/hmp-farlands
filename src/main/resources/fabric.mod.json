@@ -3,7 +3,7 @@
   "id": "farlands",
   "version": "${version}",
   "name": "Farlands",
-  "description": "A Farlands terrain adventure beyond 12,550,820 blocks: Spikelands, Cherry Lands, Grasshills, sand biomes, Chunk Lands, decaying patterns, Waterlands, Gridlands, then void.",
+  "description": "A Farlands terrain adventure with a void gap, structures, Spikelands, Cherry Lands, hills, sand biomes, repeating overworld chunks, Waterlands and Gridlands.",
   "authors": ["you"],
   "license": "MIT",
   "environment": "*",
