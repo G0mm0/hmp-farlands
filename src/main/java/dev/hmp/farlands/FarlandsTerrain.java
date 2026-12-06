@@ -21,10 +21,10 @@ import net.minecraft.world.level.block.state.BlockState;
  * The noise covers the whole height, y = -64 to y = 256, so the underside is shaped like the top.
  *
  * Output per chunk: a block kind for every block from y = -64 to y = 256:
- * 0 air, 1 stone, 2 granite, 3 diorite, 4 andesite, 5 gravel, 6 tuff, 7 grass block, 8 dirt.
+ * 0 air, 1 stone, 2 granite, 3 diorite, 4 andesite, 5 gravel, 6 grass block, 7 dirt.
  * Every exposed top surface gets a grass block with three dirt blocks under it, like the vanilla
  * surface, which gives the ledges of the walls their grass and dirt stripes.
- * Granite, diorite, andesite, gravel and tuff are natural-looking blobs, placed the way vanilla
+ * Granite, diorite, andesite and gravel are natural-looking blobs, placed the way vanilla
  * places its ore-like veins, and they only replace stone.
  */
 final class FarlandsTerrain {
@@ -39,7 +39,6 @@ final class FarlandsTerrain {
             Blocks.DIORITE.defaultBlockState(),
             Blocks.ANDESITE.defaultBlockState(),
             Blocks.GRAVEL.defaultBlockState(),
-            Blocks.TUFF.defaultBlockState(),
             Blocks.GRASS_BLOCK.defaultBlockState(),
             Blocks.DIRT.defaultBlockState()
     };
@@ -157,10 +156,10 @@ final class FarlandsTerrain {
                     if (kinds[idx] == 0) {
                         depth = 0;
                     } else if (depth == 0) {
-                        kinds[idx] = 7;
+                        kinds[idx] = 6;
                         depth = 1;
                     } else if (depth <= 3) {
-                        kinds[idx] = 8;
+                        kinds[idx] = 7;
                         depth++;
                     }
                 }
@@ -168,7 +167,7 @@ final class FarlandsTerrain {
         }
     }
 
-    // ---- natural blobs of granite, diorite, andesite, gravel and tuff -----------------------
+    // ---- natural blobs of granite, diorite, andesite and gravel ------------------------------
 
     // kind, blobs per chunk, blob size, lowest y, highest y
     private static final int[][] BLOBS = {
@@ -176,7 +175,6 @@ final class FarlandsTerrain {
             {3, 3, 64, BOTTOM, TOP}, // diorite
             {4, 3, 64, BOTTOM, TOP}, // andesite
             {5, 14, 33, BOTTOM, TOP}, // gravel
-            {6, 2, 64, BOTTOM, 64},  // tuff
     };
 
     private void placeBlobs(byte[] kinds, int chunkX, int chunkZ) {
