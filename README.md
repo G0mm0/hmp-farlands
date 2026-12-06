@@ -6,21 +6,25 @@ Vanilla world up to 12,550,820 blocks (x or z). Beyond that, on all four sides:
 |---|---|
 | 0 - 12,400 | plain Farlands |
 | 12,400 - 12,600 | void gap |
-| 12,600 - 14,100 | snowy Spikelands |
-| 14,100 - 14,900 | Cherry Lands: grass over dirt over stone |
-| 14,900 - 15,700 | Grasshills |
-| 15,700 - 16,500 | Sandhills: sand over sandstone |
-| 16,500 - 18,500 | Sand Lands: Farlands terrain in sand, sandstone and stone |
-| 18,500 - 19,300 | naturally generated overworld chunks, including biome and structure variety |
-| 19,300 - 20,900 | repeating stone pattern that decays into the void |
-| 20,900 - 21,100 | floating Waterlands |
-| 21,100 - 21,600 | sparse Gridlands |
+| 12,600 - 13,400 | Farlands with vanilla structures |
+| 13,400 - 14,900 | snowy Spikelands |
+| 14,900 - 15,700 | Cherry Lands: stepped grass and dirt terrain with cherry trees |
+| 15,700 - 16,500 | taller Grasshills |
+| 16,500 - 17,300 | taller Sandhills: sand over sandstone |
+| 17,300 - 19,300 | Sand Lands: Farlands terrain in sand, sandstone and stone |
+| 19,300 - 20,100 | naturally generated overworld chunks, including biome and structure variety |
+| 20,100 - 21,700 | random Overworld chunks repeated outward and gradually decayed |
+| 21,700 - 22,700 | floating Waterlands |
+| 22,700 - 23,200 | sparse Gridlands |
 | beyond | void |
 
-Spikes have 16-block bases with centers about 80 blocks apart. The 200-block Waterlands width is
-used because no width was specified. Water is placed at Y=-44, 20 blocks above the minimum build
-height, with no bedrock beneath it. The initial Farlands edge is eroded over its first 128 blocks
-to avoid a straight wall. Tuff blobs are not generated.
+Spikes rise up to 180 blocks above the snowy ground, vary from 3 to 6 blocks wide, and have centers
+about 80 blocks apart. Cherry Lands use terraces in 3-block height increments and include cherry
+trees; the Grasshills and Sandhills have taller hills. The decaying zone repeats Overworld chunk
+templates selected deterministically from the world seed, then removes more blocks as it approaches
+Waterlands. Waterlands are 1,000 blocks wide and contain 20 vertical layers of water from Y=-44 to
+Y=-25, with no bedrock below. The initial Farlands edge has no erosion. Tuff blobs are not
+generated.
 Only chunks generated after installing the mod are changed. Zone sizes and heights are constants at
 the top of `FarlandsMod.java`.
 
