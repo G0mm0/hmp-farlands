@@ -12,21 +12,26 @@ Vanilla world up to 12,550,820 blocks (x or z). Beyond that, on all four sides:
 | 15,700 - 16,500 | taller Grasshills |
 | 16,500 - 17,300 | taller Sandhills: sand over sandstone |
 | 17,300 - 19,300 | Sand Lands: Farlands terrain in sand, sandstone and stone |
-| 19,300 - 20,100 | naturally generated overworld chunks, including biome and structure variety |
-| 20,100 - 21,700 | random Overworld chunks repeated outward and gradually decayed |
-| 21,700 - 22,700 | floating Waterlands |
-| 22,700 - 23,200 | sparse Gridlands |
+| 19,300 - 20,100 | independently selected Overworld chunks |
+| 20,100 - 23,300 | Overworld chunks repeated outward and gradually decayed |
+| 23,300 - 24,300 | floating Waterlands |
+| 24,300 - 24,800 | grass-block Gridlands |
 | beyond | void |
 
-Spikes rise up to 180 blocks above the snowy ground, vary from 3 to 6 blocks wide, and have centers
-about 80 blocks apart. Cherry Lands use terraces in 3-block height increments and include cherry
-trees; the Grasshills and Sandhills have taller hills. The decaying zone repeats Overworld chunk
-templates selected deterministically from the world seed, then removes more blocks as it approaches
-Waterlands. Waterlands are 1,000 blocks wide and contain 20 vertical layers of water from Y=-44 to
-Y=-25, with no bedrock below. The initial Farlands edge has no erosion. Tuff blobs are not
-generated.
-Only chunks generated after installing the mod are changed. Zone sizes and heights are constants at
-the top of `FarlandsMod.java`.
+Spikes are 8-14 blocks wide, spaced about 32 blocks apart, and reach up to 250 blocks above the
+snowy ground. Cherry Lands have dense, varied cherry trees with branching trunks and clustered
+canopies, plus naturally scattered grass and flowers over 3-block terraces. Chunk Lands choose a
+different Overworld source chunk independently; Decaying Lands repeat their selected chunks and
+gradually remove blocks over 3,200 blocks. Source
+containers and structure block entities are copied with deterministic loot seeds, and dungeon
+spawners get a repeating-loot chest nearby. Natural mob spawning is suppressed in the generated
+Farlands by using the no-spawn void biome; structure spawners continue to work. Waterlands are
+1,000 blocks wide, with 20 water layers from Y=-44 to Y=-25 and no bedrock underneath. The initial
+Farlands edge has no erosion. Tuff blobs are not generated.
+
+Generated chunks are marked after the initial rewrite so subsequent loads preserve player edits.
+Editing a copied base locks it against future base refreshes. Only chunks generated after installing
+the mod are changed. Zone sizes and heights are constants at the top of `FarlandsMod.java`.
 
 Build: JDK 21, `gradle build`, jar in `build/libs/farlands-1.0.0.jar`, or push to GitHub and use the
 included workflow. Test with `/tp @s 12551000 300 0` in creative.
