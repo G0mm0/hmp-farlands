@@ -261,7 +261,7 @@ public class FarlandsMod implements ModInitializer {
 
     /** Returns the block that should be at x,y,z, or null to keep the vanilla block. */
     private static BlockState wanted(Mode mode, List<BoundingBox> boxes, byte[] terrain, int[] sandDepths,
-                                     LevelChunk decayTemplate, BlockPos decayPosition, BlockState tree,
+                                     LevelChunk template, BlockPos templatePosition, BlockState tree,
                                      int surface, BlockState current, int lx, int lz, int x, int y, int z,
                                      int d, long radialBand, int radialLocal, int angularLocal, long seed) {
         switch (mode) {
