@@ -17,6 +17,8 @@ import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerChunkEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+import net.fabricmc.fabric.api.event.player.PlayerBlockBreakEvents;
+import net.fabricmc.fabric.api.event.player.UseBlockCallback;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.Holder;
@@ -30,6 +32,8 @@ import net.minecraft.world.level.Level;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.Biomes;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.item.BlockItem;
+import net.minecraft.world.item.BucketItem;
 import net.minecraft.world.level.block.LeavesBlock;
 import net.minecraft.world.level.block.RotatedPillarBlock;
 import net.minecraft.world.level.block.state.BlockState;
@@ -37,6 +41,11 @@ import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.chunk.PalettedContainer;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.entity.SpawnerBlockEntity;
+import net.minecraft.world.level.block.entity.TrialSpawnerBlockEntity;
+import net.minecraft.world.level.block.entity.trialspawner.PlayerDetector;
+import net.minecraft.world.level.block.entity.vault.VaultBlockEntity;
+import net.minecraft.world.level.block.entity.vault.VaultConfig;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.status.ChunkStatus;
@@ -99,7 +108,8 @@ public class FarlandsMod implements ModInitializer {
     private static final int SPIKE_MIN_WIDTH = 8;
     private static final int SPIKE_MAX_WIDTH = 14;
     private static final int WATER_DEPTH = 20;
-    private static final int FLOATING_ISLAND_SPACING = 112;
+    private static final int FLOATING_ISLAND_SPACING = 96;
+    private static final int COLUMNS_PER_REWRITE_TICK = 8;
     private static final int MAX_PENDING_TEMPLATE_REWRITES = 16;
     private static final int MAX_QUEUED_TEMPLATE_REWRITES = 32;
     // -----------------------------------------------------------------------------------------
@@ -132,13 +142,58 @@ public class FarlandsMod implements ModInitializer {
 
     private static final BlockState MARKER = Blocks.STRUCTURE_VOID.defaultBlockState();
     private static final Logger LOGGER = LogUtils.getLogger();
+    private static final PlayerDetector NO_PLAYERS = (level, selector, pos, range, lineOfSight) -> List.of();
     private static final Set<Long> PENDING_TEMPLATE_REWRITES = new HashSet<>();
+    private static final Set<Long> EDITED_TEMPLATE_REWRITES = new HashSet<>();
     private static final Deque<PendingTemplateRewrite> READY_TEMPLATE_REWRITES = new ArrayDeque<>();
+    private static RewriteWork ACTIVE_TEMPLATE_REWRITE;
     private static boolean warnedAboutPendingLimit;
     private static boolean warnedAboutQueueLimit;
 
     private record PendingTemplateRewrite(ServerLevel level, LevelChunk chunk, long key,
                                           Map<Long, LevelChunk> templates) {}
+
+    private static final class RewriteWork {
+        private final ServerLevel level;
+        private final LevelChunk chunk;
+        private final Map<Long, LevelChunk> templates;
+        private final List<BoundingBox> boxes;
+        private final BlockState[] cherryTrees;
+        private final byte[] terrain;
+        private final boolean hasTemplateLands;
+        private final List<BlockState[]> originalColumns = new ArrayList<>(256);
+        private final Set<BlockPos> editedPositions = new HashSet<>();
+        private final Map<BlockPos, BlockState> editedStates = new HashMap<>();
+        private int nextColumn;
+        private int restoreColumn;
+        private boolean aborting;
+
+        private RewriteWork(ServerLevel level, LevelChunk chunk, Map<Long, LevelChunk> templates) {
+            this.level = level;
+            this.chunk = chunk;
+            this.templates = templates;
+            int minX = chunk.getPos().getMinBlockX();
+            int minZ = chunk.getPos().getMinBlockZ();
+            boolean hasStructureLands = false;
+            boolean hasCherryLands = false;
+            boolean needsTerrain = false;
+            boolean hasTemplates = false;
+            for (int lx = 0; lx < 16; lx++) {
+                for (int lz = 0; lz < 16; lz++) {
+                    Mode mode = modeAt(minX + lx, minZ + lz);
+                    hasStructureLands |= mode == Mode.STRUCTURE_FARLANDS || mode == Mode.FLOATING_LANDS;
+                    hasCherryLands |= mode == Mode.CHERRY_LANDS;
+                    needsTerrain |= mode == Mode.FARLANDS || mode == Mode.STRUCTURE_FARLANDS
+                            || mode == Mode.SAND_LANDS;
+                    hasTemplates |= mode == Mode.CHUNK_LANDS || mode == Mode.DECAYING_LANDS;
+                }
+            }
+            boxes = hasStructureLands ? structureBoxes(level, chunk.getPos(), minX, minZ) : null;
+            cherryTrees = hasCherryLands ? cherryTreeBlocks(level.getSeed(), minX, minZ) : null;
+            terrain = needsTerrain ? terrainFor(level, chunk.getPos().x, chunk.getPos().z) : null;
+            hasTemplateLands = hasTemplates;
+        }
+    }
 
     private enum Mode {
         VANILLA, VOID, FARLANDS, STRUCTURE_FARLANDS, FLOATING_LANDS, SPIKELANDS, CHERRY_LANDS,
@@ -154,15 +209,77 @@ public class FarlandsMod implements ModInitializer {
         // The rewrite is deterministic, so it is safe to run on every chunk load: a chunk that was
         // already rewritten needs no changes and is skipped quickly.
         ServerChunkEvents.CHUNK_LOAD.register((level, chunk) -> {
-            if (level.dimension() == Level.OVERWORLD) rewrite(level, chunk);
+            if (level.dimension() == Level.OVERWORLD) {
+                disableStructureMechanics(chunk);
+                rewrite(level, chunk);
+            }
+        });
+        PlayerBlockBreakEvents.AFTER.register((world, player, pos, state, blockEntity) ->
+                markPendingRewriteEdited(world, pos));
+        UseBlockCallback.EVENT.register((player, world, hand, hit) -> {
+            if (!world.isClientSide() && world.dimension() == Level.OVERWORLD
+                    && modeAt(hit.getBlockPos().getX(), hit.getBlockPos().getZ()) != Mode.VANILLA
+                    && world.getBlockState(hit.getBlockPos()).is(Blocks.VAULT)) {
+                markPendingRewriteEdited(world, hit.getBlockPos());
+                return net.minecraft.world.InteractionResult.FAIL;
+            }
+            if (player.getItemInHand(hand).getItem() instanceof BlockItem
+                    || player.getItemInHand(hand).getItem() instanceof BucketItem) {
+                markPendingRewriteEdited(world, hit.getBlockPos());
+                markPendingRewriteEdited(world, hit.getBlockPos().relative(hit.getDirection()));
+            }
+            return net.minecraft.world.InteractionResult.PASS;
         });
         ServerTickEvents.END_WORLD_TICK.register(level -> {
             if (level.dimension() == Level.OVERWORLD) processPendingTemplateRewrite(level);
         });
         ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
             PENDING_TEMPLATE_REWRITES.clear();
+            EDITED_TEMPLATE_REWRITES.clear();
             READY_TEMPLATE_REWRITES.clear();
+            ACTIVE_TEMPLATE_REWRITE = null;
         });
+    }
+
+    private static void markPendingRewriteEdited(Level world, BlockPos pos) {
+        if (world.isClientSide() || world.dimension() != Level.OVERWORLD) return;
+        long key = chunkKey(pos.getX() >> 4, pos.getZ() >> 4);
+        if (!PENDING_TEMPLATE_REWRITES.contains(key)) return;
+        EDITED_TEMPLATE_REWRITES.add(key);
+        if (ACTIVE_TEMPLATE_REWRITE != null
+                && chunkKey(ACTIVE_TEMPLATE_REWRITE.chunk.getPos().x,
+                ACTIVE_TEMPLATE_REWRITE.chunk.getPos().z) == key) {
+            ACTIVE_TEMPLATE_REWRITE.editedPositions.add(pos.immutable());
+            ACTIVE_TEMPLATE_REWRITE.aborting = true;
+        }
+    }
+
+    private static void disableStructureMechanics(LevelChunk chunk) {
+        for (BlockPos pos : chunk.getBlockEntitiesPos()) {
+            if (modeAt(pos.getX(), pos.getZ()) == Mode.VANILLA) continue;
+            BlockEntity entity = chunk.getBlockEntity(pos);
+            if (entity instanceof TrialSpawnerBlockEntity trialSpawner) {
+                trialSpawner.getTrialSpawner().setPlayerDetector(NO_PLAYERS);
+            } else if (entity instanceof VaultBlockEntity vault) {
+                VaultConfig config = vault.getConfig();
+                if (config.playerDetector() != NO_PLAYERS) {
+                    vault.setConfig(new VaultConfig(config.lootTable(), config.activationRange(),
+                            config.deactivationRange(), config.keyItem(), config.overrideLootTableToDisplay(),
+                            NO_PLAYERS, config.entitySelector()));
+                }
+            } else if (entity instanceof SpawnerBlockEntity spawner) {
+                disableMobSpawner(chunk, pos, spawner);
+            }
+        }
+    }
+
+    private static void disableMobSpawner(LevelChunk chunk, BlockPos pos, SpawnerBlockEntity spawner) {
+        CompoundTag tag = spawner.saveWithFullMetadata(chunk.getLevel().registryAccess());
+        if (tag.getIntOr("MaxNearbyEntities", 6) == 0) return;
+        tag.putInt("MaxNearbyEntities", 0);
+        BlockEntity inert = BlockEntity.loadStatic(pos, chunk.getBlockState(pos), tag,
+                chunk.getLevel().registryAccess());
+        if (inert != null) chunk.setBlockEntity(inert);
     }
 
     // ---- zones -----------------------------------------------------------------------------
@@ -190,14 +307,16 @@ public class FarlandsMod implements ModInitializer {
 
     private static void rewrite(ServerLevel level, LevelChunk chunk) {
         if (!shouldRewrite(chunk)) return;
+        long targetKey = chunkKey(chunk.getPos().x, chunk.getPos().z);
+        if (PENDING_TEMPLATE_REWRITES.contains(targetKey)) return;
         Map<Long, ChunkPos> templatePositions = requiredTemplatePositions(level.getSeed(), chunk);
         if (templatePositions.isEmpty()) {
-            rewriteReady(level, chunk, Map.of());
+            if (PENDING_TEMPLATE_REWRITES.size() < MAX_QUEUED_TEMPLATE_REWRITES) {
+                enqueueLocalFallback(level, chunk, targetKey);
+            }
             return;
         }
 
-        long targetKey = chunkKey(chunk.getPos().x, chunk.getPos().z);
-        if (PENDING_TEMPLATE_REWRITES.contains(targetKey)) return;
         if (PENDING_TEMPLATE_REWRITES.size() >= MAX_PENDING_TEMPLATE_REWRITES) {
             if (!warnedAboutPendingLimit) {
                 LOGGER.warn("Farlands: template request limit reached; deferring local chunk rewrites to avoid server stalls");
@@ -227,8 +346,10 @@ public class FarlandsMod implements ModInitializer {
         CompletableFuture.allOf(futures.values().toArray(CompletableFuture[]::new))
                 .whenCompleteAsync((ignored, error) -> {
                     if (level.getChunkSource().getChunkNow(chunk.getPos().x, chunk.getPos().z) != chunk
-                            || !shouldRewrite(chunk)) {
+                            || chunk.getBlockState(new BlockPos(chunk.getPos().getMinBlockX(), 319,
+                            chunk.getPos().getMinBlockZ())).is(Blocks.STRUCTURE_VOID)) {
                         PENDING_TEMPLATE_REWRITES.remove(targetKey);
+                        EDITED_TEMPLATE_REWRITES.remove(targetKey);
                         return;
                     }
                     if (error != null) {
@@ -261,15 +382,70 @@ public class FarlandsMod implements ModInitializer {
     }
 
     private static void processPendingTemplateRewrite(ServerLevel level) {
-        PendingTemplateRewrite pending = READY_TEMPLATE_REWRITES.peekFirst();
-        if (pending == null || pending.level() != level) return;
-        READY_TEMPLATE_REWRITES.removeFirst();
-        PENDING_TEMPLATE_REWRITES.remove(pending.key());
-        LevelChunk chunk = pending.chunk();
-        if (level.getChunkSource().getChunkNow(chunk.getPos().x, chunk.getPos().z) != chunk) return;
-        if (!shouldRewrite(chunk)) return;
-        rewriteReady(level, chunk, pending.templates());
-        sendRewrittenChunk(level, chunk);
+        if (ACTIVE_TEMPLATE_REWRITE == null) {
+            PendingTemplateRewrite pending = READY_TEMPLATE_REWRITES.peekFirst();
+            if (pending == null || pending.level() != level) return;
+            READY_TEMPLATE_REWRITES.removeFirst();
+            LevelChunk chunk = pending.chunk();
+            if (level.getChunkSource().getChunkNow(chunk.getPos().x, chunk.getPos().z) != chunk) {
+                PENDING_TEMPLATE_REWRITES.remove(pending.key());
+                EDITED_TEMPLATE_REWRITES.remove(pending.key());
+                return;
+            }
+            if (EDITED_TEMPLATE_REWRITES.remove(pending.key())) {
+                PENDING_TEMPLATE_REWRITES.remove(pending.key());
+                markChunkRewritten(chunk);
+                return;
+            }
+            if (chunk.getBlockState(new BlockPos(chunk.getPos().getMinBlockX(), 319,
+                    chunk.getPos().getMinBlockZ())).is(Blocks.STRUCTURE_VOID)) {
+                PENDING_TEMPLATE_REWRITES.remove(pending.key());
+                return;
+            }
+            ACTIVE_TEMPLATE_REWRITE = new RewriteWork(level, chunk, pending.templates());
+        }
+
+        RewriteWork work = ACTIVE_TEMPLATE_REWRITE;
+        if (work.level != level) return;
+        if (EDITED_TEMPLATE_REWRITES.contains(chunkKey(work.chunk.getPos().x, work.chunk.getPos().z))) {
+            work.aborting = true;
+        }
+        if (work.aborting) {
+            for (BlockPos pos : work.editedPositions) {
+                work.editedStates.put(pos, work.chunk.getBlockState(pos));
+            }
+            int restoreEnd = Math.min(work.nextColumn, work.restoreColumn + COLUMNS_PER_REWRITE_TICK);
+            restoreColumns(work, work.restoreColumn, restoreEnd);
+            work.restoreColumn = restoreEnd;
+            if (restoreEnd < work.nextColumn) return;
+            work.editedStates.forEach((pos, state) -> {
+                LevelChunkSection section = work.chunk.getSection(
+                        work.chunk.getSectionIndex(pos.getY()));
+                section.setBlockState(pos.getX() & 15, pos.getY() & 15, pos.getZ() & 15, state, false);
+            });
+            Heightmap.primeHeightmaps(work.chunk, EnumSet.of(
+                    Heightmap.Types.MOTION_BLOCKING,
+                    Heightmap.Types.MOTION_BLOCKING_NO_LEAVES,
+                    Heightmap.Types.OCEAN_FLOOR,
+                    Heightmap.Types.WORLD_SURFACE));
+            markChunkRewritten(work.chunk);
+            PENDING_TEMPLATE_REWRITES.remove(chunkKey(work.chunk.getPos().x, work.chunk.getPos().z));
+            EDITED_TEMPLATE_REWRITES.remove(chunkKey(work.chunk.getPos().x, work.chunk.getPos().z));
+            ACTIVE_TEMPLATE_REWRITE = null;
+            sendRewrittenChunk(level, work.chunk);
+            return;
+        }
+        int next = Math.min(256, work.nextColumn + COLUMNS_PER_REWRITE_TICK);
+        rewriteColumns(work, work.nextColumn, next);
+        work.nextColumn = next;
+        if (next < 256) return;
+
+        finishRewrite(work);
+        long key = chunkKey(work.chunk.getPos().x, work.chunk.getPos().z);
+        PENDING_TEMPLATE_REWRITES.remove(key);
+        EDITED_TEMPLATE_REWRITES.remove(key);
+        ACTIVE_TEMPLATE_REWRITE = null;
+        sendRewrittenChunk(level, work.chunk);
     }
 
     static boolean isTemplateRewritePending(LevelChunk chunk) {
@@ -304,22 +480,22 @@ public class FarlandsMod implements ModInitializer {
         Map<Long, ChunkPos> positions = new HashMap<>();
         int minX = chunk.getPos().getMinBlockX();
         int minZ = chunk.getPos().getMinBlockZ();
-        ChunkPos chunkTemplate = null;
+        boolean hasChunkLands = false;
+        boolean hasDecayingLands = false;
         for (int lx = 0; lx < 16; lx++) {
             for (int lz = 0; lz < 16; lz++) {
-                int x = minX + lx;
-                int z = minZ + lz;
-                Mode mode = modeAt(x, z);
-                ChunkPos source = null;
-                if (mode == Mode.CHUNK_LANDS) {
-                    if (chunkTemplate == null) chunkTemplate = randomChunkTemplatePosition(
-                            seed, chunk.getPos().x, chunk.getPos().z);
-                    source = chunkTemplate;
-                } else if (mode == Mode.DECAYING_LANDS) {
-                    source = decayTemplatePosition(seed, x, z);
-                }
-                if (source != null) positions.put(chunkKey(source.x, source.z), source);
+                Mode mode = modeAt(minX + lx, minZ + lz);
+                hasChunkLands |= mode == Mode.CHUNK_LANDS;
+                hasDecayingLands |= mode == Mode.DECAYING_LANDS;
             }
+        }
+        if (hasChunkLands) {
+            ChunkPos source = randomChunkTemplatePosition(seed, chunk.getPos().x, chunk.getPos().z);
+            positions.put(chunkKey(source.x, source.z), source);
+        }
+        if (hasDecayingLands) {
+            ChunkPos source = decayTemplatePosition(seed, minX + 8, minZ + 8);
+            positions.put(chunkKey(source.x, source.z), source);
         }
         return positions;
     }
@@ -352,111 +528,132 @@ public class FarlandsMod implements ModInitializer {
         return true;
     }
 
-    private static void rewriteReady(ServerLevel level, LevelChunk chunk, Map<Long, LevelChunk> templates) {
-        ChunkPos cp = chunk.getPos();
-        int minX = cp.getMinBlockX();
-        int minZ = cp.getMinBlockZ();
-        BlockPos marker = new BlockPos(minX, 319, minZ);
+    private static void rewriteColumns(RewriteWork work, int start, int end) {
+        LevelChunk chunk = work.chunk;
+        int minX = chunk.getPos().getMinBlockX();
+        int minZ = chunk.getPos().getMinBlockZ();
+        long seed = work.level.getSeed();
+        for (int column = start; column < end; column++) {
+            int lx = column / 16;
+            int lz = column % 16;
+            BlockState[] originalColumn = snapshotColumn(chunk, lx, lz);
+            work.originalColumns.add(originalColumn);
+            int x = minX + lx;
+            int z = minZ + lz;
+            Mode mode = modeAt(x, z);
+            if (mode == Mode.VANILLA) continue;
+            int d = Math.max(Math.abs(x), Math.abs(z)) - EDGE;
+            int surface = surfaceHeight(seed, mode, x, z);
+            int[] sandDepths = mode == Mode.SAND_LANDS
+                    ? surfaceDepths(work.terrain, lx, lz) : null;
+            double islandShape = mode == Mode.FLOATING_LANDS
+                    ? floatingIslandShape(seed, x, z) : 0.0D;
+            int islandTop = mode == Mode.FLOATING_LANDS
+                    ? floatingIslandSurface(seed, x, z) : 0;
+            BlockState[] islandSource = mode == Mode.FLOATING_LANDS ? originalColumn : null;
+            int islandSourceSurface = mode == Mode.FLOATING_LANDS
+                    ? chunk.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, lx, lz) - 1 : 0;
+            boolean xMajor = Math.abs(x) >= Math.abs(z);
+            int minorCoordinate = xMajor ? z : x;
+            int radialLocal = Math.floorMod(d - END_CHUNK_LANDS, 16);
+            int angularLocal = Math.floorMod(minorCoordinate, 16);
+            long radialBand = Math.floorDiv((long) d - END_CHUNK_LANDS, 16L);
+            ChunkPos sourcePosition = mode == Mode.CHUNK_LANDS
+                    ? randomChunkTemplatePosition(seed, chunk.getPos().x, chunk.getPos().z)
+                    : mode == Mode.DECAYING_LANDS
+                    ? decayTemplatePosition(seed, minX + 8, minZ + 8) : null;
+            LevelChunk template = sourcePosition == null ? null
+                    : work.templates.get(chunkKey(sourcePosition.x, sourcePosition.z));
+            BlockPos columnTemplatePosition = template == null ? null
+                    : templatePosition(template, mode, x, z, lx, lz);
+            BlockPos.MutableBlockPos templatePosition = template == null
+                    ? null : new BlockPos.MutableBlockPos(columnTemplatePosition.getX(), BOTTOM,
+                    columnTemplatePosition.getZ());
 
-        boolean hasStructureLands = false;
-        boolean hasCherryLands = false;
-        boolean hasTemplateLands = false;
-        for (int lx = 0; lx < 16; lx++) {
-            for (int lz = 0; lz < 16; lz++) {
-                Mode mode = modeAt(minX + lx, minZ + lz);
-                hasStructureLands |= mode == Mode.STRUCTURE_FARLANDS || mode == Mode.FLOATING_LANDS;
-                hasCherryLands |= mode == Mode.CHERRY_LANDS;
-                hasTemplateLands |= mode == Mode.CHUNK_LANDS || mode == Mode.DECAYING_LANDS;
-            }
-        }
-        List<BoundingBox> boxes = hasStructureLands ? structureBoxes(level, cp, minX, minZ) : null;
-        BlockState[] cherryTrees = hasCherryLands ? cherryTreeBlocks(level.getSeed(), minX, minZ) : null;
-        byte[] terrain = null;
-        boolean changed = false;
-        for (int lx = 0; lx < 16; lx++) {
-            for (int lz = 0; lz < 16; lz++) {
-                int x = minX + lx;
-                int z = minZ + lz;
-                Mode mode = modeAt(x, z);
-                if (mode == Mode.VANILLA) continue;
-                int d = Math.max(Math.abs(x), Math.abs(z)) - EDGE;
-                if ((mode == Mode.FARLANDS || mode == Mode.STRUCTURE_FARLANDS || mode == Mode.SAND_LANDS)
-                        && terrain == null) {
-                    terrain = terrainFor(level, minX >> 4, minZ >> 4);
-                }
-                int surface = surfaceHeight(level.getSeed(), mode, x, z);
-                int[] sandDepths = mode == Mode.SAND_LANDS ? surfaceDepths(terrain, lx, lz) : null;
-                double islandShape = mode == Mode.FLOATING_LANDS
-                        ? floatingIslandShape(level.getSeed(), x, z) : 0.0D;
-                int islandTop = mode == Mode.FLOATING_LANDS
-                        ? chunk.getHeight(Heightmap.Types.OCEAN_FLOOR, lx, lz) - 1 : 0;
-                boolean xMajor = Math.abs(x) >= Math.abs(z);
-                int minorCoordinate = xMajor ? z : x;
-                int radialLocal = Math.floorMod(d - END_CHUNK_LANDS, 16);
-                int angularLocal = Math.floorMod(minorCoordinate, 16);
-                long radialBand = Math.floorDiv((long) d - END_CHUNK_LANDS, 16L);
-                ChunkPos sourcePosition = mode == Mode.CHUNK_LANDS
-                        ? randomChunkTemplatePosition(level.getSeed(), cp.x, cp.z)
-                        : mode == Mode.DECAYING_LANDS
-                        ? decayTemplatePosition(level.getSeed(), x, z) : null;
-                LevelChunk template = sourcePosition == null ? null
-                        : templates.get(chunkKey(sourcePosition.x, sourcePosition.z));
-                BlockPos columnTemplatePosition = template == null ? null
-                        : templatePosition(template, mode, x, z, lx, lz);
-                BlockPos.MutableBlockPos templatePosition = template == null
-                        ? null : new BlockPos.MutableBlockPos(columnTemplatePosition.getX(), BOTTOM,
-                                columnTemplatePosition.getZ());
-
-                for (int si = 0; si < chunk.getSectionsCount(); si++) {
-                    LevelChunkSection section = chunk.getSection(si);
-                    int baseY = chunk.getSectionYFromSectionIndex(si) << 4;
-                    for (int ly = 0; ly < 16; ly++) {
-                        int y = baseY + ly;
-                        BlockState current = section.getBlockState(lx, ly, lz);
-                        BlockState tree = cherryTrees == null || y < BOTTOM || y > TOP
-                                ? null : cherryTrees[FarlandsTerrain.index(lx, lz, y)];
-                        if (templatePosition != null) templatePosition.set(columnTemplatePosition.getX(), y,
-                                columnTemplatePosition.getZ());
-                        BlockState want = wanted(mode, boxes, terrain, sandDepths, template, templatePosition,
-                                tree, surface, islandShape, islandTop, current, lx, lz, x, y, z, d, radialBand,
-                                radialLocal, angularLocal, level.getSeed());
-                        if (want == null) continue; // keep what vanilla generated
-                        if (section.getBlockState(lx, ly, lz) != want) {
-                            section.setBlockState(lx, ly, lz, want, false);
-                            changed = true;
-                        }
+            for (int si = 0; si < chunk.getSectionsCount(); si++) {
+                LevelChunkSection section = chunk.getSection(si);
+                int baseY = chunk.getSectionYFromSectionIndex(si) << 4;
+                for (int ly = 0; ly < 16; ly++) {
+                    int y = baseY + ly;
+                    BlockState current = section.getBlockState(lx, ly, lz);
+                    BlockState tree = work.cherryTrees == null || y < BOTTOM || y > TOP
+                            ? null : work.cherryTrees[FarlandsTerrain.index(lx, lz, y)];
+                    if (templatePosition != null) templatePosition.set(columnTemplatePosition.getX(), y,
+                            columnTemplatePosition.getZ());
+                    BlockState want = wanted(mode, work.boxes, work.terrain, sandDepths, template, templatePosition,
+                            tree, surface, islandShape, islandTop, islandSource, islandSourceSurface, current,
+                            lx, lz, x, y, z, d, radialBand,
+                            radialLocal, angularLocal, seed);
+                    if (want != null && section.getBlockState(lx, ly, lz) != want) {
+                        section.setBlockState(lx, ly, lz, want, false);
                     }
                 }
             }
         }
+    }
 
-        if (changed) {
-            // Drop block entities (chests, spawners, ...) whose block no longer exists.
-            for (BlockPos pos : new ArrayList<>(chunk.getBlockEntitiesPos())) {
-                if (!chunk.getBlockState(pos).hasBlockEntity()) chunk.removeBlockEntity(pos);
+    private static BlockState[] snapshotColumn(LevelChunk chunk, int lx, int lz) {
+        BlockState[] states = new BlockState[chunk.getSectionsCount() * 16];
+        for (int si = 0; si < chunk.getSectionsCount(); si++) {
+            LevelChunkSection section = chunk.getSection(si);
+            for (int ly = 0; ly < 16; ly++) {
+                states[si * 16 + ly] = section.getBlockState(lx, ly, lz);
             }
-
-            Heightmap.primeHeightmaps(chunk, EnumSet.of(
-                    Heightmap.Types.MOTION_BLOCKING,
-                    Heightmap.Types.MOTION_BLOCKING_NO_LEAVES,
-                    Heightmap.Types.OCEAN_FLOOR,
-                    Heightmap.Types.WORLD_SURFACE));
         }
+        return states;
+    }
 
-        if (hasTemplateLands) {
-            copyTemplateBlockEntities(level, chunk, level.getSeed(), minX, minZ, templates);
+    private static void restoreColumns(RewriteWork work, int start, int end) {
+        LevelChunk chunk = work.chunk;
+        for (int column = start; column < end; column++) {
+            if (column >= work.originalColumns.size()) continue;
+            int lx = column / 16;
+            int lz = column % 16;
+            BlockState[] original = work.originalColumns.get(column);
+            for (int si = 0; si < chunk.getSectionsCount(); si++) {
+                LevelChunkSection section = chunk.getSection(si);
+                for (int ly = 0; ly < 16; ly++) {
+                    BlockPos pos = new BlockPos(chunk.getPos().getMinBlockX() + lx,
+                            (chunk.getSectionYFromSectionIndex(si) << 4) + ly,
+                            chunk.getPos().getMinBlockZ() + lz);
+                    if (work.editedPositions.contains(pos)) continue;
+                    section.setBlockState(lx, ly, lz, original[si * 16 + ly], false);
+                }
+            }
         }
+    }
+
+    private static void finishRewrite(RewriteWork work) {
+        ServerLevel level = work.level;
+        LevelChunk chunk = work.chunk;
+        int minX = chunk.getPos().getMinBlockX();
+        int minZ = chunk.getPos().getMinBlockZ();
+        for (BlockPos pos : new ArrayList<>(chunk.getBlockEntitiesPos())) {
+            if (!chunk.getBlockState(pos).hasBlockEntity()) chunk.removeBlockEntity(pos);
+        }
+        Heightmap.primeHeightmaps(chunk, EnumSet.of(
+                Heightmap.Types.MOTION_BLOCKING,
+                Heightmap.Types.MOTION_BLOCKING_NO_LEAVES,
+                Heightmap.Types.OCEAN_FLOOR,
+                Heightmap.Types.WORLD_SURFACE));
+        if (work.hasTemplateLands) {
+            copyTemplateBlockEntities(level, chunk, level.getSeed(), minX, minZ, work.templates);
+        }
+        disableStructureMechanics(chunk);
         replaceFarlandsBiomes(level, chunk);
+        markChunkRewritten(chunk);
+    }
 
-        // Remember that this chunk is done. Placing a block through the normal method also flags the
-        // chunk as unsaved, so everything above is written to disk.
+    private static void markChunkRewritten(LevelChunk chunk) {
+        BlockPos marker = new BlockPos(chunk.getPos().getMinBlockX(), 319, chunk.getPos().getMinBlockZ());
         chunk.setBlockState(marker, MARKER, 0);
     }
 
     /** Returns the block that should be at x,y,z, or null to keep the vanilla block. */
     private static BlockState wanted(Mode mode, List<BoundingBox> boxes, byte[] terrain, int[] sandDepths,
                                      LevelChunk template, BlockPos templatePosition, BlockState tree,
-                                     int surface, double islandShape, int islandTop, BlockState current,
+                                     int surface, double islandShape, int islandTop, BlockState[] islandSource,
+                                     int islandSourceSurface, BlockState current,
                                      int lx, int lz, int x, int y, int z, int d, long radialBand,
                                      int radialLocal, int angularLocal, long seed) {
         switch (mode) {
@@ -485,14 +682,17 @@ public class FarlandsMod implements ModInitializer {
                     }
                 }
                 if (islandShape <= 0.0D) return AIR;
-                int islandBottom = islandTop - 8 - (int) Math.round(islandShape * 42.0D);
+                int islandBottom = islandTop - 12 - (int) Math.round(islandShape * 72.0D);
                 if (y < islandBottom) return AIR;
-                if (y > islandTop) {
-                    return current.isAir() || !current.getFluidState().isEmpty()
-                            ? AIR : inactiveStructureBlock(current);
+                int sourceY = islandSourceSurface + y - islandTop;
+                if (sourceY < BOTTOM || sourceY > BUILD_TOP) return AIR;
+                BlockState source = islandSource[sourceY - BOTTOM];
+                if (sourceY >= islandSourceSurface - 6 && isExposedStone(source)) {
+                    BlockState cover = islandSoil(islandSource, islandSourceSurface);
+                    if (cover != null) return cover;
                 }
-                return current.isAir() || !current.getFluidState().isEmpty()
-                        ? Blocks.STONE.defaultBlockState() : inactiveStructureBlock(current);
+                return source.isAir() || !source.getFluidState().isEmpty()
+                        ? AIR : inactiveStructureBlock(source);
             }
             case SPIKELANDS:
                 return layeredTerrain(y, surface, Blocks.STONE.defaultBlockState(),
@@ -559,11 +759,24 @@ public class FarlandsMod implements ModInitializer {
     }
 
     private static BlockState inactiveStructureBlock(BlockState state) {
-        if (state.is(Blocks.SPAWNER)) return Blocks.CRYING_OBSIDIAN.defaultBlockState();
-        if (state.is(Blocks.TRIAL_SPAWNER)) return Blocks.TUFF_BRICKS.defaultBlockState();
-        if (state.is(Blocks.VAULT)) return Blocks.CHISELED_TUFF.defaultBlockState();
         if (state.is(Blocks.TUFF)) return Blocks.STONE.defaultBlockState();
         return state;
+    }
+
+    private static boolean isExposedStone(BlockState state) {
+        return state.is(Blocks.STONE) || state.is(Blocks.DEEPSLATE) || state.is(Blocks.GRANITE)
+                || state.is(Blocks.DIORITE) || state.is(Blocks.ANDESITE) || state.is(Blocks.TUFF);
+    }
+
+    private static BlockState islandSoil(BlockState[] column, int surface) {
+        for (int depth = 0; depth <= 8 && surface - depth >= BOTTOM; depth++) {
+            BlockState state = column[surface - depth - BOTTOM];
+            if (state.is(Blocks.GRASS_BLOCK) || state.is(Blocks.PODZOL) || state.is(Blocks.DIRT)
+                    || state.is(Blocks.COARSE_DIRT) || state.is(Blocks.ROOTED_DIRT)
+                    || state.is(Blocks.MYCELIUM) || state.is(Blocks.MOSS_BLOCK)
+                    || state.is(Blocks.SAND) || state.is(Blocks.RED_SAND)) return state;
+        }
+        return null;
     }
 
     private static int[] surfaceDepths(byte[] terrain, int lx, int lz) {
@@ -641,7 +854,7 @@ public class FarlandsMod implements ModInitializer {
                 double along = Math.abs(offsetX * Math.cos(angle) + offsetZ * Math.sin(angle));
                 double across = Math.abs(-offsetX * Math.sin(angle) + offsetZ * Math.cos(angle));
                 double halfLength = 46.0D + Long.remainderUnsigned(hash >>> 27, 29L);
-                double halfWidth = 8.0D + Long.remainderUnsigned(hash >>> 36, 5L);
+                double halfWidth = 3.0D + Long.remainderUnsigned(hash >>> 36, 3L);
                 double alongShape = 1.0D - smooth(Math.min(1.0D, along / halfLength));
                 double acrossShape = 1.0D - Math.min(1.0D, across / halfWidth);
                 double height = 72.0D + Long.remainderUnsigned(hash >>> 45, 49L);
@@ -672,14 +885,19 @@ public class FarlandsMod implements ModInitializer {
                 double offsetZ = z - centerZ;
                 double along = offsetX * Math.cos(angle) + offsetZ * Math.sin(angle);
                 double across = -offsetX * Math.sin(angle) + offsetZ * Math.cos(angle);
-                double radiusX = 34.0D + Long.remainderUnsigned(hash >>> 23, 15L);
-                double radiusZ = 22.0D + Long.remainderUnsigned(hash >>> 32, 11L);
+                double radiusX = 42.0D + Long.remainderUnsigned(hash >>> 23, 20L);
+                double radiusZ = 28.0D + Long.remainderUnsigned(hash >>> 32, 18L);
                 double distance = Math.sqrt(along * along / (radiusX * radiusX)
                         + across * across / (radiusZ * radiusZ));
                 shape = Math.max(shape, 1.0D - distance + edgeVariation);
             }
         }
         return shape;
+    }
+
+    private static int floatingIslandSurface(long seed, int x, int z) {
+        return 132 + (int) Math.round(smoothNoise(seed, x, z, 88, 0xF10A73L) * 30.0D
+                + smoothNoise(seed, x, z, 27, 0xF10A74L) * 11.0D);
     }
 
     private static ChunkPos decayTemplatePosition(long seed, int x, int z) {
@@ -755,7 +973,8 @@ public class FarlandsMod implements ModInitializer {
             if (mode != Mode.CHUNK_LANDS && mode != Mode.DECAYING_LANDS) continue;
             ChunkPos sourcePosition = mode == Mode.CHUNK_LANDS
                     ? randomChunkTemplatePosition(seed, target.getPos().x, target.getPos().z)
-                    : decayTemplatePosition(seed, pos.getX(), pos.getZ());
+                    : decayTemplatePosition(seed, target.getPos().getMinBlockX() + 8,
+                    target.getPos().getMinBlockZ() + 8);
             long sourceKey = chunkKey(sourcePosition.x, sourcePosition.z);
             if (templates.containsKey(sourceKey) && sourceKey != targetKey) {
                 target.removeBlockEntity(pos);
@@ -770,7 +989,8 @@ public class FarlandsMod implements ModInitializer {
                 if (mode != Mode.CHUNK_LANDS && mode != Mode.DECAYING_LANDS) continue;
                 ChunkPos sourcePosition = mode == Mode.CHUNK_LANDS
                         ? randomChunkTemplatePosition(seed, target.getPos().x, target.getPos().z)
-                        : decayTemplatePosition(seed, x, z);
+                        : decayTemplatePosition(seed, target.getPos().getMinBlockX() + 8,
+                        target.getPos().getMinBlockZ() + 8);
                 LevelChunk source = templates.get(chunkKey(sourcePosition.x, sourcePosition.z));
                 if (source == null || source == target) continue;
                 boolean xMajor = Math.abs(x) >= Math.abs(z);
