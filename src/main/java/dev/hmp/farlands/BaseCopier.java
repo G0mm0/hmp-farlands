@@ -14,6 +14,8 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.Random;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -39,7 +41,9 @@ import net.minecraft.world.level.block.EntityBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.ChunkAccess;
 import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.storage.LevelResource;
 
@@ -58,8 +62,9 @@ import net.minecraft.world.level.storage.LevelResource;
  *            walking from the base straight to the Farlands can run into it. The position is fixed
  *            by a seeded random number, so it never changes.
  * COPY     - whole chunk columns (every block from the bedrock to the build limit, biomes, signs, chests and
- *            other block entities) are copied one chunk every few ticks so the
- *            server never lags. Containers arrive EMPTY (setting copyContainerItems=false is the default).
+ *            other block entities) are copied one chunk per second. Source and destination chunks are
+ *            requested asynchronously, so this job never blocks the server waiting for chunk generation.
+ *            Containers arrive EMPTY (setting copyContainerItems=false is the default).
  *            Entities (mobs, item frames, armor stands) are not copied.
  * REFRESH  - every `refreshMinutes` game minutes the copy is updated with the current state of the
  *            base, but only if the base was not damaged: if more than `removedLimit` blocks that
@@ -86,7 +91,7 @@ final class BaseCopier {
 
     private static final int DETECT_INTERVAL = 1200; // ticks
     private static final int SAVE_INTERVAL = 6000;   // ticks
-    private static final int JOB_INTERVAL = 4;       // ticks between two chunk jobs
+    private static final int JOB_INTERVAL = 20;  // ticks between two chunk jobs
     private static final BlockState MARKER = Blocks.STRUCTURE_VOID.defaultBlockState();
 
     // ---- state ------------------------------------------------------------------------------
@@ -121,6 +126,8 @@ final class BaseCopier {
         int stacksSeen;    // item stacks found in the containers of the base
         int stacksCopied;  // item stacks that ended up in the containers of the copy
         int emptied;       // containers (and other item holders) that were left empty on purpose
+        CompletableFuture<LevelChunk> destination;
+        CompletableFuture<LevelChunk> source;
 
         Task(Base base, boolean compareFirst) {
             this.base = base;
@@ -358,15 +365,19 @@ final class BaseCopier {
         int dz = sz + (base.dstCz - base.srcCz);
 
         try {
-            LevelChunk dst = level.getChunk(dx, dz); // generates the chunk in the Farlands if it does not exist yet
+            if (task.destination == null) task.destination = requestChunk(level, dx, dz);
+            if (task.source == null) task.source = requestChunk(level, sx, sz);
+            if (!task.destination.isDone() || !task.source.isDone()) return;
+
+            LevelChunk dst = task.destination.join();
             if (FarlandsMod.isTemplateRewritePending(dst)) return;
+            LevelChunk src = task.source.join();
             if (task.phase == 0) {
                 if (dst.getInhabitedTime() > 0L) {
                     base.locked = true;
                     finish(task, now, "somebody has been to the copy in the Farlands, it is locked and stays as it is");
                     return;
                 }
-                LevelChunk src = level.getChunk(sx, sz);
                 task.removed += countRemoved(src, dst, removedLimit - task.removed + 1);
                 if (task.removed > removedLimit) {
                     finish(task, now, "looks damaged (" + task.removed + "+ blocks gone), the old copy is kept");
@@ -383,7 +394,6 @@ final class BaseCopier {
                     finish(task, now, "somebody has been to the copy in the Farlands, it is locked and stays as it is");
                     return;
                 }
-                LevelChunk src = level.getChunk(sx, sz);
                 copyChunk(level, src, dst, (dx - sx) * 16, (dz - sz) * 16, task);
                 task.index++;
                 if (task.index >= side * side) {
@@ -395,10 +405,28 @@ final class BaseCopier {
                             : where + task.emptied + " containers left empty on purpose");
                 }
             }
+            task.destination = null;
+            task.source = null;
         } catch (RuntimeException e) {
             LOGGER.error("Farlands: copying a base failed, trying again later", e);
             finish(task, now, "failed");
         }
+    }
+
+    private static CompletableFuture<LevelChunk> requestChunk(ServerLevel level, int chunkX, int chunkZ) {
+        LevelChunk loaded = level.getChunkSource().getChunkNow(chunkX, chunkZ);
+        if (loaded != null) return CompletableFuture.completedFuture(loaded);
+        return level.getChunkSource().getChunkFuture(chunkX, chunkZ, ChunkStatus.FULL, true)
+                .thenApply(result -> {
+                    if (!result.isSuccess()) {
+                        throw new CompletionException(new IllegalStateException(result.getError()));
+                    }
+                    ChunkAccess access = result.orElseThrow(() ->
+                            new IllegalStateException("Chunk request completed without a result"));
+                    if (access instanceof LevelChunk fullChunk) return fullChunk;
+                    throw new CompletionException(new IllegalStateException(
+                            "Full chunk request returned " + access.getClass().getName()));
+                });
     }
 
     // ---- compare and copy -------------------------------------------------------------------
