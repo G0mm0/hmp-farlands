@@ -41,16 +41,17 @@ import net.minecraft.world.level.levelgen.structure.StructureStart;
  *   d      0 - 12,400   plain Farlands
  *   d 12,400 - 12,600   void gap
  *   d 12,600 - 13,400   Farlands with vanilla structures
- *   d 13,400 - 14,900   snowy Spikelands
- *   d 14,900 - 15,700   Cherry Lands
- *   d 15,700 - 16,500   Grasshills
- *   d 16,500 - 17,300   Sandhills
- *   d 17,300 - 19,300   Sand Lands
- *   d 19,300 - 20,100   naturally generated overworld chunks
- *   d 20,100 - 23,300   repeating overworld chunks that decay
- *   d 23,300 - 24,300   floating Waterlands
- *   d 24,300 - 24,800   grassy Gridlands
- *   d        > 24,800   void
+ *   d 13,400 - 14,400   Floating Lands with vanilla structures
+ *   d 14,400 - 15,900   snowy Spikelands
+ *   d 15,900 - 16,700   Cherry Lands
+ *   d 16,700 - 17,500   narrow Grasshills ridges
+ *   d 17,500 - 18,300   narrow Sandhills ridges
+ *   d 18,300 - 20,300   Sand Lands
+ *   d 20,300 - 21,100   naturally generated overworld chunks
+ *   d 21,100 - 24,300   repeating overworld chunks that decay
+ *   d 24,300 - 25,300   floating Waterlands
+ *   d 25,300 - 25,800   grassy Gridlands
+ *   d        > 25,800   void
  *
  * The "Farlands" terrain is the old terrain noise breaking down past 12,550,820 blocks (see
  * FarlandsTerrain): tall stretched walls and curtains of stone from y=-64 up to about y=255.
@@ -65,6 +66,7 @@ public class FarlandsMod implements ModInitializer {
     static final int PLAIN = 12_400;        // plain stone Farlands
     static final int GAP = 200;             // void gap
     static final int STRUCTURE_LANDS = 800;
+    static final int FLOATING_LANDS = 1_000;
     static final int SPIKELANDS = 1_500;
     static final int CHERRY_LANDS = 800;
     static final int GRASSHILLS = 800;
@@ -83,12 +85,14 @@ public class FarlandsMod implements ModInitializer {
     private static final int SPIKE_MIN_WIDTH = 8;
     private static final int SPIKE_MAX_WIDTH = 14;
     private static final int WATER_DEPTH = 20;
+    private static final int FLOATING_ISLAND_SPACING = 192;
     // -----------------------------------------------------------------------------------------
 
     private static final int END_PLAIN = PLAIN;
     private static final int END_GAP = END_PLAIN + GAP;
     private static final int END_STRUCTURE_LANDS = END_GAP + STRUCTURE_LANDS;
-    private static final int END_SPIKELANDS = END_STRUCTURE_LANDS + SPIKELANDS;
+    private static final int END_FLOATING_LANDS = END_STRUCTURE_LANDS + FLOATING_LANDS;
+    private static final int END_SPIKELANDS = END_FLOATING_LANDS + SPIKELANDS;
     private static final int END_CHERRY_LANDS = END_SPIKELANDS + CHERRY_LANDS;
     private static final int END_GRASSHILLS = END_CHERRY_LANDS + GRASSHILLS;
     private static final int END_SANDHILLS = END_GRASSHILLS + SANDHILLS;
@@ -113,7 +117,8 @@ public class FarlandsMod implements ModInitializer {
     private static final BlockState MARKER = Blocks.STRUCTURE_VOID.defaultBlockState();
 
     private enum Mode {
-        VANILLA, VOID, FARLANDS, STRUCTURE_FARLANDS, SPIKELANDS, CHERRY_LANDS, GRASSHILLS, SANDHILLS,
+        VANILLA, VOID, FARLANDS, STRUCTURE_FARLANDS, FLOATING_LANDS, SPIKELANDS, CHERRY_LANDS,
+        GRASSHILLS, SANDHILLS,
         SAND_LANDS, CHUNK_LANDS, DECAYING_LANDS, WATER_LANDS, GRID_LANDS
     }
 
@@ -137,6 +142,7 @@ public class FarlandsMod implements ModInitializer {
         if (d < END_PLAIN) return Mode.FARLANDS;
         if (d < END_GAP) return Mode.VOID;
         if (d < END_STRUCTURE_LANDS) return Mode.STRUCTURE_FARLANDS;
+        if (d < END_FLOATING_LANDS) return Mode.FLOATING_LANDS;
         if (d < END_SPIKELANDS) return Mode.SPIKELANDS;
         if (d < END_CHERRY_LANDS) return Mode.CHERRY_LANDS;
         if (d < END_GRASSHILLS) return Mode.GRASSHILLS;
@@ -152,37 +158,51 @@ public class FarlandsMod implements ModInitializer {
     // ---- chunk rewrite ---------------------------------------------------------------------
 
     private static void rewrite(ServerLevel level, LevelChunk chunk) {
+        if (!shouldRewrite(chunk)) return;
+        rewriteReady(level, chunk);
+    }
+
+    private static boolean shouldRewrite(LevelChunk chunk) {
         ChunkPos cp = chunk.getPos();
         int minX = cp.getMinBlockX();
         int minZ = cp.getMinBlockZ();
 
         // Chunks completely inside the vanilla world are left alone.
         int far = Math.max(Math.max(Math.abs(minX), Math.abs(minX + 15)), Math.max(Math.abs(minZ), Math.abs(minZ + 15)));
-        if (far < EDGE) return;
+        if (far < EDGE) return false;
 
         // Already processed once? Then leave the chunk alone, so player changes are kept.
         BlockPos marker = new BlockPos(minX, 319, minZ);
-        if (chunk.getBlockState(marker).is(Blocks.STRUCTURE_VOID)) return;
+        if (chunk.getBlockState(marker).is(Blocks.STRUCTURE_VOID)) return false;
         // A chunk that players have already spent time in (from an older version of this mod) is adopted
         // as it is, with its builds and holes, instead of being rewritten again.
         if (chunk.getInhabitedTime() > 0L) {
             chunk.setBlockState(marker, MARKER, 0);
-            return;
+            return false;
         }
+        return true;
+    }
+
+    private static void rewriteReady(ServerLevel level, LevelChunk chunk) {
+        ChunkPos cp = chunk.getPos();
+        int minX = cp.getMinBlockX();
+        int minZ = cp.getMinBlockZ();
+        BlockPos marker = new BlockPos(minX, 319, minZ);
+        Map<Long, LevelChunk> decayTemplates = new HashMap<>();
 
         boolean hasStructureLands = false;
         boolean hasCherryLands = false;
+        boolean hasDecayingLands = false;
         for (int lx = 0; lx < 16; lx++) {
             for (int lz = 0; lz < 16; lz++) {
                 Mode mode = modeAt(minX + lx, minZ + lz);
-                hasStructureLands |= mode == Mode.STRUCTURE_FARLANDS;
+                hasStructureLands |= mode == Mode.STRUCTURE_FARLANDS || mode == Mode.FLOATING_LANDS;
                 hasCherryLands |= mode == Mode.CHERRY_LANDS;
+                hasDecayingLands |= mode == Mode.DECAYING_LANDS;
             }
         }
         List<BoundingBox> boxes = hasStructureLands ? structureBoxes(level, cp, minX, minZ) : null;
         BlockState[] cherryTrees = hasCherryLands ? cherryTreeBlocks(level.getSeed(), minX, minZ) : null;
-        Map<Long, LevelChunk> decayTemplates = new HashMap<>();
-        Map<Long, LevelChunk> chunkTemplates = new HashMap<>();
         byte[] terrain = null;
         boolean changed = false;
         for (int lx = 0; lx < 16; lx++) {
@@ -198,17 +218,18 @@ public class FarlandsMod implements ModInitializer {
                 }
                 int surface = surfaceHeight(level.getSeed(), mode, x, z);
                 int[] sandDepths = mode == Mode.SAND_LANDS ? surfaceDepths(terrain, lx, lz) : null;
-                LevelChunk chunkTemplate = mode == Mode.CHUNK_LANDS
-                        ? randomChunkTemplate(level, level.getSeed(), minX >> 4, minZ >> 4, 0xC8A11L, chunkTemplates)
-                        : null;
+                double islandShape = mode == Mode.FLOATING_LANDS
+                        ? floatingIslandShape(level.getSeed(), x, z) : 0.0D;
+                int islandTop = mode == Mode.FLOATING_LANDS
+                        ? floatingIslandSurface(level.getSeed(), x, z) : 0;
                 boolean xMajor = Math.abs(x) >= Math.abs(z);
                 int minorCoordinate = xMajor ? z : x;
                 int radialLocal = Math.floorMod(d - END_CHUNK_LANDS, 16);
                 int angularLocal = Math.floorMod(minorCoordinate, 16);
                 long radialBand = Math.floorDiv((long) d - END_CHUNK_LANDS, 16L);
                 LevelChunk decayTemplate = mode == Mode.DECAYING_LANDS
-                        ? decayTemplate(level, level.getSeed(), minorCoordinate, decayTemplates) : null;
-                LevelChunk template = chunkTemplate != null ? chunkTemplate : decayTemplate;
+                        ? decayTemplate(level, level.getSeed(), x, z, decayTemplates) : null;
+                LevelChunk template = decayTemplate;
                 BlockPos columnTemplatePosition = template == null ? null
                         : templatePosition(template, mode, x, z, lx, lz);
                 BlockPos.MutableBlockPos templatePosition = template == null
@@ -226,7 +247,7 @@ public class FarlandsMod implements ModInitializer {
                         if (templatePosition != null) templatePosition.set(columnTemplatePosition.getX(), y,
                                 columnTemplatePosition.getZ());
                         BlockState want = wanted(mode, boxes, terrain, sandDepths, template, templatePosition,
-                                tree, surface, current, lx, lz, x, y, z, d, radialBand,
+                                tree, surface, islandShape, islandTop, current, lx, lz, x, y, z, d, radialBand,
                                 radialLocal, angularLocal, level.getSeed());
                         if (want == null) continue; // keep what vanilla generated
                         if (section.getBlockState(lx, ly, lz) != want) {
@@ -251,7 +272,9 @@ public class FarlandsMod implements ModInitializer {
                     Heightmap.Types.WORLD_SURFACE));
         }
 
-        copyTemplateBlockEntities(level, chunk, level.getSeed(), minX, minZ, chunkTemplates, decayTemplates);
+        if (hasDecayingLands) {
+            copyTemplateBlockEntities(level, chunk, level.getSeed(), minX, minZ, decayTemplates);
+        }
         replaceFarlandsBiomes(level, chunk);
 
         // Remember that this chunk is done. Placing a block through the normal method also flags the
@@ -262,8 +285,9 @@ public class FarlandsMod implements ModInitializer {
     /** Returns the block that should be at x,y,z, or null to keep the vanilla block. */
     private static BlockState wanted(Mode mode, List<BoundingBox> boxes, byte[] terrain, int[] sandDepths,
                                      LevelChunk template, BlockPos templatePosition, BlockState tree,
-                                     int surface, BlockState current, int lx, int lz, int x, int y, int z,
-                                     int d, long radialBand, int radialLocal, int angularLocal, long seed) {
+                                     int surface, double islandShape, int islandTop, BlockState current,
+                                     int lx, int lz, int x, int y, int z, int d, long radialBand,
+                                     int radialLocal, int angularLocal, long seed) {
         switch (mode) {
             case VOID:
                 return AIR;
@@ -279,6 +303,19 @@ public class FarlandsMod implements ModInitializer {
                     }
                 }
                 return terrainBlock(terrain, lx, lz, y);
+            case FLOATING_LANDS: {
+                if (boxes != null) {
+                    for (BoundingBox box : boxes) {
+                        if (box.isInside(x, y, z)) return null;
+                    }
+                }
+                if (islandShape <= 0.0D) return AIR;
+                int islandBottom = islandTop - 8 - (int) Math.round(islandShape * 42.0D);
+                if (y > islandTop || y < islandBottom) return AIR;
+                if (y == islandTop) return Blocks.GRASS_BLOCK.defaultBlockState();
+                if (y >= islandTop - 3) return Blocks.DIRT.defaultBlockState();
+                return Blocks.STONE.defaultBlockState();
+            }
             case SPIKELANDS:
                 return layeredTerrain(y, surface, Blocks.STONE.defaultBlockState(),
                         Blocks.SNOW_BLOCK.defaultBlockState(), 1, Blocks.SNOW_BLOCK.defaultBlockState());
@@ -300,8 +337,7 @@ public class FarlandsMod implements ModInitializer {
                 return Blocks.STONE.defaultBlockState();
             }
             case CHUNK_LANDS:
-                BlockState chunkBlock = template.getBlockState(templatePosition);
-                return chunkBlock.is(Blocks.TUFF) ? Blocks.STONE.defaultBlockState() : chunkBlock;
+                return current.is(Blocks.TUFF) ? Blocks.STONE.defaultBlockState() : current;
             case DECAYING_LANDS: {
                 double decayProgress = (d - END_CHUNK_LANDS) / (double) DECAYING_LANDS;
                 if (y < BOTTOM || y > TOP) return AIR;
@@ -391,51 +427,110 @@ public class FarlandsMod implements ModInitializer {
             return 68 + Math.floorDiv((int) Math.round(terraces), 3) * 3;
         }
         if (mode == Mode.GRASSHILLS) {
-            return 66 + (int) Math.round(smoothNoise(seed, x, z, 160, 911L) * 48.0D
-                    + smoothNoise(seed, x, z, 48, 173L) * 18.0D);
+            return ridgedSurface(seed, x, z, 0x6A551L);
         }
         if (mode == Mode.SANDHILLS) {
-            return 65 + (int) Math.round(smoothNoise(seed, x, z, 128, 911L) * 40.0D
-                    + smoothNoise(seed, x, z, 40, 173L) * 15.0D);
+            return ridgedSurface(seed, x, z, 0x5A4D1L);
         }
         return 64;
     }
 
-    private static LevelChunk decayTemplate(ServerLevel level, long seed, int minorCoordinate,
+    private static int ridgedSurface(long seed, int x, int z, long salt) {
+        int spacing = 72;
+        int tileX = Math.floorDiv(x, spacing);
+        int tileZ = Math.floorDiv(z, spacing);
+        double ridgeHeight = 0.0D;
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                long hash = mix(seed, tileX + dx, tileZ + dz, salt);
+                int centerX = (tileX + dx) * spacing + spacing / 2
+                        + (int) Long.remainderUnsigned(hash, spacing / 2L) - spacing / 4;
+                int centerZ = (tileZ + dz) * spacing + spacing / 2
+                        + (int) Long.remainderUnsigned(hash >>> 9, spacing / 2L) - spacing / 4;
+                double angle = Long.remainderUnsigned(hash >>> 18, 360L) * Math.PI / 180.0D;
+                double offsetX = x - centerX;
+                double offsetZ = z - centerZ;
+                double along = Math.abs(offsetX * Math.cos(angle) + offsetZ * Math.sin(angle));
+                double across = Math.abs(-offsetX * Math.sin(angle) + offsetZ * Math.cos(angle));
+                double halfLength = 46.0D + Long.remainderUnsigned(hash >>> 27, 29L);
+                double halfWidth = 9.0D + Long.remainderUnsigned(hash >>> 36, 9L);
+                double alongShape = 1.0D - smooth(Math.min(1.0D, along / halfLength));
+                double acrossShape = 1.0D - smooth(Math.min(1.0D, across / halfWidth));
+                double height = 72.0D + Long.remainderUnsigned(hash >>> 45, 49L);
+                ridgeHeight = Math.max(ridgeHeight, height * alongShape * acrossShape);
+            }
+        }
+        double valley = 61.0D + smoothNoise(seed, x, z, 96, salt ^ 0x4A11L) * 5.0D
+                + smoothNoise(seed, x, z, 28, salt ^ 0x7B19L) * 3.0D;
+        return (int) Math.round(valley + ridgeHeight);
+    }
+
+    private static double floatingIslandShape(long seed, int x, int z) {
+        int spacing = FLOATING_ISLAND_SPACING;
+        int tileX = Math.floorDiv(x, spacing);
+        int tileZ = Math.floorDiv(z, spacing);
+        double shape = 0.0D;
+        double edgeVariation = smoothNoise(seed, x, z, 28, 0x1A5E1L) * 0.10D
+                + smoothNoise(seed, x, z, 11, 0x1A5E2L) * 0.035D;
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                long hash = mix(seed, tileX + dx, tileZ + dz, 0xF10A71L);
+                int centerX = (tileX + dx) * spacing + spacing / 2
+                        + (int) Long.remainderUnsigned(hash, 49L) - 24;
+                int centerZ = (tileZ + dz) * spacing + spacing / 2
+                        + (int) Long.remainderUnsigned(hash >>> 7, 49L) - 24;
+                double angle = Long.remainderUnsigned(hash >>> 14, 360L) * Math.PI / 180.0D;
+                double offsetX = x - centerX;
+                double offsetZ = z - centerZ;
+                double along = offsetX * Math.cos(angle) + offsetZ * Math.sin(angle);
+                double across = -offsetX * Math.sin(angle) + offsetZ * Math.cos(angle);
+                double radiusX = 54.0D + Long.remainderUnsigned(hash >>> 23, 35L);
+                double radiusZ = 32.0D + Long.remainderUnsigned(hash >>> 32, 25L);
+                double distance = Math.sqrt(along * along / (radiusX * radiusX)
+                        + across * across / (radiusZ * radiusZ));
+                shape = Math.max(shape, 1.0D - distance + edgeVariation);
+            }
+        }
+        return shape;
+    }
+
+    private static int floatingIslandSurface(long seed, int x, int z) {
+        return 128 + (int) Math.round(smoothNoise(seed, x, z, 76, 0xF10A73L) * 12.0D
+                + smoothNoise(seed, x, z, 23, 0xF10A74L) * 6.0D);
+    }
+
+    private static LevelChunk decayTemplate(ServerLevel level, long seed, int x, int z,
                                             Map<Long, LevelChunk> templates) {
-        long angularBand = Math.floorDiv((long) minorCoordinate, 16L);
-        return templates.computeIfAbsent(angularBand, band -> {
-            long hash = mix(seed, band, 0xD3CA7L, 0x71A1L);
-            int sourceChunkX = (int) Long.remainderUnsigned(hash, 125_001L) - 62_500;
-            int sourceChunkZ = (int) Long.remainderUnsigned(hash >>> 11, 125_001L) - 62_500;
-            return level.getChunk(sourceChunkX, sourceChunkZ);
-        });
+        ChunkPos source = decayTemplatePosition(seed, x, z);
+        long key = chunkKey(source.x, source.z);
+        return templates.computeIfAbsent(key, ignored -> level.getChunk(source.x, source.z));
     }
 
-    private static LevelChunk randomChunkTemplate(ServerLevel level, long seed, int targetChunkX,
-                                                  int targetChunkZ, long salt,
-                                                  Map<Long, LevelChunk> templates) {
-        long key = ((long) targetChunkX << 32) ^ (targetChunkZ & 0xFFFFFFFFL);
-        return templates.computeIfAbsent(key, ignored -> {
-            long hash = mix(seed, targetChunkX, targetChunkZ, salt);
-            int sourceChunkX = (int) Long.remainderUnsigned(hash, 100_001L) - 50_000;
-            int sourceChunkZ = (int) Long.remainderUnsigned(hash >>> 11, 100_001L) - 50_000;
-            return level.getChunk(sourceChunkX, sourceChunkZ);
-        });
+    private static ChunkPos decayTemplatePosition(long seed, int x, int z) {
+        boolean xMajor = Math.abs(x) >= Math.abs(z);
+        int major = xMajor ? x : z;
+        int minor = xMajor ? z : x;
+        long angularBand = Math.floorDiv((long) minor, 16L);
+        long orientation = (xMajor ? 1L : 2L) * (major < 0 ? -1L : 1L);
+        long hash = mix(seed, angularBand, orientation, 0xD3CA7L);
+        int distanceIntoChunkLands = 16 + (int) Long.remainderUnsigned(hash, CHUNK_LANDS - 32L);
+        int sourceRadius = EDGE + END_SAND_LANDS + distanceIntoChunkLands;
+        int targetRadius = Math.max(Math.abs(x), Math.abs(z));
+        int sourceMajor = Integer.signum(major) * sourceRadius;
+        int sourceMinor = Integer.signum(minor)
+                * (int) Math.round(Math.abs((long) minor) * sourceRadius / (double) targetRadius);
+        int sourceX = xMajor ? sourceMajor : sourceMinor;
+        int sourceZ = xMajor ? sourceMinor : sourceMajor;
+        return new ChunkPos(sourceX >> 4, sourceZ >> 4);
     }
 
-    private static LevelChunk templateForColumn(ServerLevel level, long seed, Mode mode, int x, int z,
-                                                int targetChunkX, int targetChunkZ,
-                                                Map<Long, LevelChunk> chunkTemplates,
+    private static long chunkKey(int chunkX, int chunkZ) {
+        return ((long) chunkX << 32) ^ (chunkZ & 0xFFFFFFFFL);
+    }
+
+    private static LevelChunk templateForColumn(ServerLevel level, long seed, int x, int z,
                                                 Map<Long, LevelChunk> decayTemplates) {
-        if (mode == Mode.CHUNK_LANDS) {
-            return randomChunkTemplate(level, seed, targetChunkX, targetChunkZ, 0xC8A11L, chunkTemplates);
-        }
-        if (mode == Mode.DECAYING_LANDS) {
-            int minor = Math.abs(x) >= Math.abs(z) ? z : x;
-            return decayTemplate(level, seed, minor, decayTemplates);
-        }
-        return null;
+        return decayTemplate(level, seed, x, z, decayTemplates);
     }
 
     private static BlockPos templatePosition(LevelChunk template, Mode mode, int x, int z, int lx, int lz) {
@@ -480,12 +575,12 @@ public class FarlandsMod implements ModInitializer {
 
     private static void copyTemplateBlockEntities(ServerLevel level, LevelChunk target, long seed,
                                                   int minX, int minZ,
-                                                  Map<Long, LevelChunk> chunkTemplates,
                                                   Map<Long, LevelChunk> decayTemplates) {
+        Map<Long, Map<Long, List<BlockPos>>> blockEntitiesByTemplate = new HashMap<>();
         List<BlockPos> oldPositions = new ArrayList<>(target.getBlockEntitiesPos());
         for (BlockPos pos : oldPositions) {
             Mode mode = modeAt(pos.getX(), pos.getZ());
-            if (mode == Mode.CHUNK_LANDS || mode == Mode.DECAYING_LANDS) target.removeBlockEntity(pos);
+            if (mode == Mode.DECAYING_LANDS) target.removeBlockEntity(pos);
         }
 
         for (int lx = 0; lx < 16; lx++) {
@@ -493,20 +588,23 @@ public class FarlandsMod implements ModInitializer {
                 int x = minX + lx;
                 int z = minZ + lz;
                 Mode mode = modeAt(x, z);
-                if (mode != Mode.CHUNK_LANDS && mode != Mode.DECAYING_LANDS) continue;
-                LevelChunk source = templateForColumn(level, seed, mode, x, z,
-                        target.getPos().x, target.getPos().z, chunkTemplates, decayTemplates);
+                if (mode != Mode.DECAYING_LANDS) continue;
+                LevelChunk source = templateForColumn(level, seed, x, z, decayTemplates);
                 boolean xMajor = Math.abs(x) >= Math.abs(z);
                 int d = Math.max(Math.abs(x), Math.abs(z)) - EDGE;
                 int radialLocal = Math.floorMod(d - END_CHUNK_LANDS, 16);
                 int angularLocal = Math.floorMod(xMajor ? z : x, 16);
                 int sourceX = source.getPos().getMinBlockX()
-                        + (mode == Mode.CHUNK_LANDS ? lx : xMajor ? radialLocal : angularLocal);
+                        + (xMajor ? radialLocal : angularLocal);
                 int sourceZ = source.getPos().getMinBlockZ()
-                        + (mode == Mode.CHUNK_LANDS ? lz : xMajor ? angularLocal : radialLocal);
+                        + (xMajor ? angularLocal : radialLocal);
 
-                for (BlockPos sourcePos : source.getBlockEntitiesPos()) {
-                    if (sourcePos.getX() != sourceX || sourcePos.getZ() != sourceZ) continue;
+                long sourceKey = chunkKey(source.getPos().x, source.getPos().z);
+                Map<Long, List<BlockPos>> entitiesByColumn = blockEntitiesByTemplate.computeIfAbsent(
+                        sourceKey, ignored -> blockEntitiesByColumn(source));
+                long columnKey = chunkKey(sourceX - source.getPos().getMinBlockX(),
+                        sourceZ - source.getPos().getMinBlockZ());
+                for (BlockPos sourcePos : entitiesByColumn.getOrDefault(columnKey, List.of())) {
                     BlockPos targetPos = new BlockPos(x, sourcePos.getY(), z);
                     BlockState state = target.getBlockState(targetPos);
                     if (!state.hasBlockEntity()) continue;
@@ -527,6 +625,17 @@ public class FarlandsMod implements ModInitializer {
                 }
             }
         }
+    }
+
+    private static Map<Long, List<BlockPos>> blockEntitiesByColumn(LevelChunk chunk) {
+        Map<Long, List<BlockPos>> entitiesByColumn = new HashMap<>();
+        int minX = chunk.getPos().getMinBlockX();
+        int minZ = chunk.getPos().getMinBlockZ();
+        for (BlockPos pos : chunk.getBlockEntitiesPos()) {
+            long key = chunkKey(pos.getX() - minX, pos.getZ() - minZ);
+            entitiesByColumn.computeIfAbsent(key, ignored -> new ArrayList<>()).add(pos);
+        }
+        return entitiesByColumn;
     }
 
     private static void placeDungeonChest(ServerLevel level, LevelChunk target, BlockPos spawner,
@@ -566,7 +675,7 @@ public class FarlandsMod implements ModInitializer {
         for (int tileX = firstTileX; tileX <= lastTileX; tileX++) {
             for (int tileZ = firstTileZ; tileZ <= lastTileZ; tileZ++) {
                 long hash = mix(seed, tileX, tileZ, 0xC4E22L);
-                if (Long.remainderUnsigned(hash, 100L) >= 90L) continue;
+                if (Long.remainderUnsigned(hash, 100L) >= 68L) continue;
 
                 int treeX = tileX * spacing + 1 + (int) Long.remainderUnsigned(hash >>> 9, spacing - 2L);
                 int treeZ = tileZ * spacing + 1 + (int) Long.remainderUnsigned(hash >>> 19, spacing - 2L);
