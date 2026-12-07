@@ -359,6 +359,7 @@ final class BaseCopier {
 
         try {
             LevelChunk dst = level.getChunk(dx, dz); // generates the chunk in the Farlands if it does not exist yet
+            if (FarlandsMod.isTemplateRewritePending(dst)) return;
             if (task.phase == 0) {
                 if (dst.getInhabitedTime() > 0L) {
                     base.locked = true;
